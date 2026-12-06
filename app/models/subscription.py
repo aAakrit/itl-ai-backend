@@ -80,6 +80,8 @@ class Subscription(Base):
     # Set when an admin created/edited this outside the normal payment flow
     # (manual subscription, validity override, plan change, suspend, etc).
     created_by_admin_id = Column(Integer, ForeignKey("users.id"), nullable=True)
+    # The salesman (staff member) this subscription is credited to
+    salesman_id = Column(Integer, ForeignKey("users.id"), nullable=True)
     notes = Column(Text, nullable=True)
 
     created_at = Column(DateTime, default=datetime.utcnow)

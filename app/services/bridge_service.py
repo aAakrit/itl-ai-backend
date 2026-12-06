@@ -371,6 +371,28 @@ def set_connector_enabled(db, user_id: int, connector: str, enabled: bool, admin
     return sync_subscription(db, sub) if sub else True
 
 
+def _effective_bridge_sub(db, sub):
+    """The subscription the Bridge servers should hold for this customer: of all their ACTIVE
+    plans that include ITL Bridge AI, the one that ends last (so buying/adding a longer plan —
+    or editing an older one — never leaves the servers with an earlier end date).
+    Falls back to the subscription passed in when there is no active Bridge plan."""
+    from app.models.subscription import Subscription
+
+    now = datetime.utcnow()
+    rows = (
+        db.query(Subscription)
+        .filter(Subscription.user_id == sub.user_id, Subscription.status == "active")
+        .all()
+    )
+    live = [
+        s for s in rows
+        if (s.expiry_date is None or s.expiry_date > now) and product_service.BRIDGE in product_service.products_of(s)
+    ]
+    if not live:
+        return sub
+    return max(live, key=lambda s: (s.expiry_date or datetime.max, s.id))
+
+
 def sync_subscription(db, sub) -> bool:
     """Pushes a website Subscription to every configured MCP server (GST and Income Tax).
     Safe to call after every change — returns True only when every call that was needed
@@ -379,6 +401,8 @@ def sync_subscription(db, sub) -> bool:
         connectors = configured_connectors()
         if not connectors or sub is None:
             return False
+
+        sub = _effective_bridge_sub(db, sub)
 
         code = resolve_plan_code(
             sub.plan_id, sub.billing_cycle,

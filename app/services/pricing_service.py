@@ -22,6 +22,8 @@ GST: 18%. Customers in the seller's state (config.SELLER_STATE) are charged
 shown — the total is the same.
 """
 
+import logging
+import re
 from decimal import Decimal
 from typing import Optional
 
@@ -31,6 +33,8 @@ from sqlalchemy.orm import Session
 from app.config import SELLER_STATE
 from app.services import cms_page as cms_page_service
 from app.services import products as product_service
+
+logger = logging.getLogger(__name__)
 
 GST_RATE = Decimal("18.00")
 HALF_RATE = Decimal("9.00")
@@ -99,6 +103,36 @@ def get_cms_plans(db: Session) -> list[dict]:
     return content.get("pricingPlans") or []
 
 
+def _infer_term_years(plan: dict, plan_id: str) -> int:
+    """The plan's term in years. Uses `termYears`; if the pricing-page entry doesn't have it (an older
+    or hand-edited entry), falls back to what the plan's own id / name / period says
+    ("bundle_5year", "5 Year Plan"...). Without this a 5-year plan silently became a 1-year one."""
+    raw = plan.get("termYears")
+    try:
+        if raw not in (None, "", 0, "0"):
+            return max(1, int(raw))
+    except (TypeError, ValueError):
+        pass
+    for text in (plan_id, _first_present(plan, CANDIDATE_NAME_KEYS), plan.get("period"), plan.get("badge")):
+        m = re.search(r"(\d+)\s*[-_ ]?\s*years?", str(text or ""), re.I)
+        if m:
+            years = max(1, int(m.group(1)))
+            logger.warning("Pricing plan '%s' has no termYears — read %s year(s) from its id/name. Add termYears to the plan.", plan_id, years)
+            return years
+    return 1
+
+
+def _infer_products(plan: dict, plan_id: str) -> list:
+    raw = plan.get("products")
+    if raw:
+        return raw
+    # No products listed: the bundle_* / bridge_* plans are ITL Bridge AI; anything else is ITL AI.
+    if str(plan_id).startswith(("bundle_", "bridge_")):
+        logger.warning("Pricing plan '%s' has no products — treating it as ITL Bridge AI. Add products to the plan.", plan_id)
+        return [product_service.BRIDGE]
+    return [product_service.ITL_AI]
+
+
 def resolve_plan(db: Session, plan_id: str, billing_cycle: Optional[str] = None) -> dict:
     """
     Live plan lookup. `billing_cycle` is accepted for old callers and ignored —
@@ -131,11 +165,8 @@ def resolve_plan(db: Session, plan_id: str, billing_cycle: Optional[str] = None)
     if base_price <= 0:
         raise HTTPException(status_code=400, detail=f"Plan '{plan_id}' is not purchasable.")
 
-    products = product_service.validate_sellable(plan.get("products") or [product_service.ITL_AI])
-    try:
-        term_years = int(plan.get("termYears") or 1)
-    except (TypeError, ValueError):
-        term_years = 1
+    products = product_service.validate_sellable(_infer_products(plan, str(plan_id)))
+    term_years = _infer_term_years(plan, str(plan_id))
 
     amounts = tax_split(base_price, None)
     return {

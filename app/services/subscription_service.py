@@ -22,6 +22,83 @@ from app.services.audit_service import log_action
 
 TWO_PLACES = Decimal("0.01")
 
+# An admin-only trial plan with hand-picked dates. Not on the pricing page. It is cancelled
+# automatically the moment the customer buys a real plan.
+DEMO_PLAN_ID = "demo"
+
+
+def _active_unexpired(db: Session, user_id: int, now: Optional[datetime] = None) -> list:
+    now = now or datetime.utcnow()
+    return (
+        db.query(Subscription)
+        .filter(
+            Subscription.user_id == user_id,
+            Subscription.status == "active",
+            or_(Subscription.expiry_date.is_(None), Subscription.expiry_date > now),
+        )
+        .all()
+    )
+
+
+def _end_of(sub: Subscription) -> datetime:
+    return sub.expiry_date or datetime.max
+
+
+def end_demo_subscriptions(db: Session, user_id: int, reason: str) -> int:
+    """Cancel any live demo subscription (called when the customer buys a real plan). No commit."""
+    now = datetime.utcnow()
+    ended = 0
+    for s in _active_unexpired(db, user_id, now):
+        if s.plan_id == DEMO_PLAN_ID:
+            s.status = "cancelled"
+            s.expiry_date = min(s.expiry_date, now) if s.expiry_date else now
+            s.notes = (f"{s.notes}\n" if s.notes else "") + reason
+            s.updated_at = now
+            ended += 1
+    return ended
+
+
+def validate_salesman(db: Session, salesman_id: Optional[int]) -> Optional[int]:
+    if salesman_id is None:
+        return None
+    user = db.query(User).filter(User.id == salesman_id, User.is_staff.is_(True)).first()
+    if not user:
+        raise HTTPException(status_code=400, detail="The selected salesman is not available.")
+    return salesman_id
+
+
+def product_plan_summary(db: Session, user_id: int, product: str) -> dict:
+    """One product's plan for the account page: final date across ALL active subscriptions that
+    include it, the list of those subscriptions, or — if none is active — the latest one and why it ended."""
+    now = datetime.utcnow()
+    subs = db.query(Subscription).filter(Subscription.user_id == user_id).order_by(Subscription.id.desc()).all()
+    mine = [s for s in subs if product in product_service.products_of(s)]
+    if not mine:
+        return {"status": None, "plan_name": None, "start_date": None, "valid_until": None, "plans": []}
+
+    active = [s for s in mine if s.status == "active" and (s.expiry_date is None or s.expiry_date > now)]
+    if active:
+        best = max(active, key=_end_of)
+        return {
+            "status": "active",
+            "plan_name": best.plan_name,
+            "start_date": min((s.start_date for s in active if s.start_date), default=None),
+            "valid_until": best.expiry_date,
+            "plans": [
+                {"plan_name": s.plan_name, "start_date": s.start_date, "expiry_date": s.expiry_date}
+                for s in sorted(active, key=_end_of)
+            ],
+        }
+    latest = max(mine, key=lambda s: (s.expiry_date or datetime.min, s.id))
+    status = "expired" if latest.status == "active" else latest.status
+    return {
+        "status": status,
+        "plan_name": latest.plan_name,
+        "start_date": latest.start_date,
+        "valid_until": latest.expiry_date,
+        "plans": [],
+    }
+
 
 def get(db: Session, subscription_id: int) -> Subscription:
     sub = db.query(Subscription).filter(Subscription.id == subscription_id).first()
@@ -86,9 +163,9 @@ def latest_bridge_subscription(db: Session, user_id: int) -> Optional[Subscripti
     now = datetime.utcnow()
     subs = db.query(Subscription).filter(Subscription.user_id == user_id).order_by(Subscription.id.desc()).all()
     with_bridge = [s for s in subs if product_service.BRIDGE in product_service.products_of(s)]
-    for s in with_bridge:
-        if s.status == "active" and (s.expiry_date is None or s.expiry_date > now):
-            return s
+    live = [s for s in with_bridge if s.status == "active" and (s.expiry_date is None or s.expiry_date > now)]
+    if live:
+        return max(live, key=_end_of)  # the one that lasts longest decides "valid till"
     return with_bridge[0] if with_bridge else None
 
 
@@ -110,6 +187,8 @@ def check_purchase_allowed(db: Session, user_id: int, new_products: list[str]) -
     )
     wanted = set(new_products)
     for sub in actives:
+        if sub.plan_id == DEMO_PLAN_ID:
+            continue  # a demo is replaced by the purchase, so it can't block it
         have = set(product_service.products_of(sub))
         if wanted < have:
             raise HTTPException(
@@ -149,16 +228,11 @@ def activate_purchase(
     term = int(plan["term_years"])
     wanted = set(products)
 
-    actives = (
-        db.query(Subscription)
-        .filter(
-            Subscription.user_id == user_id,
-            Subscription.status == "active",
-            or_(Subscription.expiry_date.is_(None), Subscription.expiry_date > now),
-        )
-        .order_by(Subscription.expiry_date.desc())
-        .all()
-    )
+    # A demo ends the moment a real plan is bought.
+    end_demo_subscriptions(db, user_id, f"Demo ended — customer purchased {plan['plan_name']}.")
+
+    actives = [s for s in _active_unexpired(db, user_id, now) if s.plan_id != DEMO_PLAN_ID]
+    actives.sort(key=_end_of, reverse=True)
 
     same = next((s for s in actives if set(product_service.products_of(s)) == wanted), None)
     snapshot = {
@@ -215,10 +289,27 @@ def create_manual(db: Session, admin_id: int, payload) -> Subscription:
     if not user:
         raise HTTPException(status_code=404, detail="User not found.")
 
-    pricing = pricing_service.resolve_plan(db, payload.plan_id)
+    is_demo = payload.plan_id == DEMO_PLAN_ID
+    if is_demo:
+        # Admin-only trial: no price, and the admin must pick both dates.
+        if payload.override_start_date is None or payload.override_expiry_date is None:
+            raise HTTPException(status_code=400, detail="A demo needs a start date and an end date.")
+        pricing = {
+            "plan_id": DEMO_PLAN_ID,
+            "plan_name": "Demo",
+            "products": [product_service.ITL_AI, product_service.BRIDGE],
+            "term_years": 1,
+            "billing_cycle": "demo",
+            "base_price": Decimal("0.00"),
+            "gst_rate": Decimal("18.00"),
+            "gst_amount": Decimal("0.00"),
+            "payable_amount": Decimal("0.00"),
+        }
+    else:
+        pricing = pricing_service.resolve_plan(db, payload.plan_id)
     products = product_service.validate_sellable(payload.products) if getattr(payload, "products", None) else pricing["products"]
 
-    if payload.override_base_price is not None:
+    if payload.override_base_price is not None and not is_demo:
         base = payload.override_base_price
         gst_amount = (base * pricing["gst_rate"] / Decimal("100")).quantize(TWO_PLACES)
         pricing = {
@@ -228,8 +319,26 @@ def create_manual(db: Session, admin_id: int, payload) -> Subscription:
             "payable_amount": (base + gst_amount).quantize(TWO_PLACES),
         }
 
-    start = payload.override_start_date or datetime.utcnow()
+    start = payload.override_start_date
+    if start is None and getattr(payload, "start_after_current", False) and not is_demo:
+        # Stack: begin when the customer's current plan(s) for the same product(s) end.
+        wanted = set(products)
+        ends = [
+            s.expiry_date
+            for s in _active_unexpired(db, payload.user_id)
+            if s.plan_id != DEMO_PLAN_ID and s.expiry_date and wanted & set(product_service.products_of(s))
+        ]
+        if ends:
+            start = max(ends)
+    start = start or datetime.utcnow()
     expiry = payload.override_expiry_date or product_service.add_years(start, pricing["term_years"])
+    if expiry <= start:
+        raise HTTPException(status_code=400, detail="The end date must be after the start date.")
+    salesman_id = validate_salesman(db, getattr(payload, "salesman_id", None))
+
+    if not is_demo:
+        # A real plan ends any demo the customer is on.
+        end_demo_subscriptions(db, payload.user_id, f"Demo ended — {pricing['plan_name']} added by an admin.")
 
     sub = Subscription(
         user_id=payload.user_id,
@@ -247,6 +356,7 @@ def create_manual(db: Session, admin_id: int, payload) -> Subscription:
         start_date=start,
         expiry_date=expiry,
         created_by_admin_id=admin_id,
+        salesman_id=salesman_id,
         notes=payload.notes,
     )
     db.add(sub)
@@ -282,6 +392,8 @@ def update(db: Session, admin_id: int, subscription_id: int, payload) -> Subscri
     }
 
     data = payload.dict(exclude_unset=True, exclude={"reason"})
+    if "salesman_id" in data:
+        data["salesman_id"] = validate_salesman(db, data["salesman_id"])
 
     if "plan_id" in data:
         pricing = pricing_service.resolve_plan(db, data["plan_id"])

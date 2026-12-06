@@ -101,7 +101,10 @@ def _legacy_row(row: dict) -> list[str]:
     sub = row.get("subscription") or {}
     col4 = _fmt_date_short(sub.get("expiry_date"))
 
-    col5 = sub.get("notes") or ""
+    # Founder member detail: the user's own founder record (falls back to the plan note, as before).
+    col5 = (row.get("founder_details") or "") if row.get("is_founder_member") else (sub.get("notes") or "")
+    if row.get("is_founder_member") and not col5:
+        col5 = "Founder Member"
 
     return [col1, col2, col3, col4, col5]
 
@@ -128,7 +131,9 @@ FULL_FIELDS: list[Field] = [
     ("Subscription Status", lambda r: _s((r.get("subscription") or {}).get("status"))),
     ("Subscription Expiry", lambda r: _fmt_date((r.get("subscription") or {}).get("expiry_date"))),
     ("GSTIN", lambda r: _s(r.get("gstin"))),
-    ("Role", lambda r: "Admin" if r.get("is_admin") else ("Staff" if r.get("is_staff") else "User")),
+    ("Role", lambda r: "Admin" if r.get("is_admin") else ("Salesman" if r.get("is_staff") else "User")),
+    ("Founder Member", lambda r: "Yes" if r.get("is_founder_member") else "No"),
+    ("Founder Member Detail", lambda r: _s(r.get("founder_details"))),
     ("Approved At", lambda r: _fmt_date(r.get("approved_at"))),
     ("Last Updated", lambda r: _fmt_date(r.get("updated_at"))),
     ("Billing Cycle", lambda r: _s((r.get("subscription") or {}).get("billing_cycle"))),

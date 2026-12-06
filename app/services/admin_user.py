@@ -32,13 +32,13 @@ def _current_subscription_subquery(db: Session):
     is enforced by the subscription service.
     """
     now = datetime.utcnow()
+    is_live = and_(Subscription.status == "active", Subscription.expiry_date > now)
     rank = func.row_number().over(
         partition_by=Subscription.user_id,
         order_by=(
-            case(
-                (and_(Subscription.status == "active", Subscription.expiry_date > now), 0),
-                else_=1,
-            ),
+            case((is_live, 0), else_=1),
+            # Several live plans: show the one that ends last. Otherwise the most recently created.
+            case((is_live, Subscription.expiry_date), else_=None).desc().nullslast(),
             Subscription.created_at.desc(),
             Subscription.id.desc(),
         ),
@@ -74,7 +74,7 @@ def _role_name(user: User) -> str:
     if user.is_admin:
         return "Admin"
     if user.is_staff:
-        return "Staff"
+        return "Salesman"
     return "User"
 
 
@@ -112,6 +112,7 @@ def _subscription_summary(sub: Optional[Subscription]) -> dict:
     return {
         "id": sub.id,
         "user_id": sub.user_id,
+        "salesman_id": getattr(sub, "salesman_id", None),
         "plan_id": sub.plan_id,
         "plan_name": sub.plan_name,
         "billing_cycle": sub.billing_cycle,
@@ -221,6 +222,8 @@ def _build_user_row(user: User, subscription, payment, ai_usage) -> dict:
         "city": user.city,
         "state": user.state,
         "pin_code": user.pin_code,
+        "is_founder_member": bool(getattr(user, "is_founder_member", False)),
+        "founder_details": getattr(user, "founder_details", None),
         "plan": subscription.plan_name if subscription else getattr(user, "plan", None),
         "role": _role_name(user),
         "status": user.status,
@@ -351,7 +354,13 @@ def get_users(
                 User.name.ilike(term),
                 User.email.ilike(term),
                 User.mobile.ilike(term),
+                User.telephone.ilike(term),
                 User.firm.ilike(term),
+                User.address.ilike(term),
+                User.city.ilike(term),
+                User.state.ilike(term),
+                User.pin_code.ilike(term),
+                User.gstin.ilike(term),
             )
         )
 
@@ -452,6 +461,8 @@ def get_users(
     sortable = {
         "name": User.name,
         "email": User.email,
+        "city": func.lower(User.city),
+        "state": func.lower(User.state),
         "status": User.status,
         "created_at": User.created_at,
         "last_login": getattr(User, "last_login", User.created_at),
@@ -463,14 +474,36 @@ def get_users(
     }
 
     sort_column = sortable.get(sort, User.created_at)
-    query = query.order_by(sort_column.asc() if order.lower() == "asc" else sort_column.desc())
+    if sort in ("city", "state"):
+        # People with no city / state go last in either direction; ties keep a stable A-Z name order.
+        primary = sort_column.asc() if order.lower() == "asc" else sort_column.desc()
+        query = query.order_by(primary.nullslast(), func.lower(User.name).asc())
+    else:
+        query = query.order_by(sort_column.asc() if order.lower() == "asc" else sort_column.desc())
 
     total = query.count()
     rows = query.offset((page - 1) * limit).limit(limit).all()
 
+    # How many live plans each customer has, so the table can say "+1 more plan".
+    live_counts: dict[int, int] = {}
+    ids = [r[0].id for r in rows]
+    if ids:
+        live_counts = dict(
+            db.query(Subscription.user_id, func.count(Subscription.id))
+            .filter(
+                Subscription.user_id.in_(ids),
+                Subscription.status == "active",
+                Subscription.expiry_date > datetime.utcnow(),
+            )
+            .group_by(Subscription.user_id)
+            .all()
+        )
+
     items = []
     for user, subscription, payment, ai_usage in rows:
-        items.append(_build_user_row(user, subscription, payment, ai_usage))
+        row = _build_user_row(user, subscription, payment, ai_usage)
+        row["active_subscription_count"] = live_counts.get(user.id, 0)
+        items.append(row)
 
     return {"items": items, "page": page, "limit": limit, "total": total}
 
@@ -495,14 +528,39 @@ def get_user(db: Session, user_id: int):
     return user
 
 
+def _workspace_access(db: Session, user: User, live: list) -> dict:
+    """Whether (and why) the customer can open the ITL AI workspace — shown to admins so
+    "he can still open the workspace" has an answer."""
+    if user.is_admin:
+        return {"allowed": True, "reason": "Admin accounts always have workspace access."}
+    if user.is_staff:
+        return {"allowed": True, "reason": "Salesman accounts always have workspace access."}
+    for s in live:
+        if product_service.ITL_AI in product_service.products_of(s):
+            until = s.expiry_date.strftime("%d %b %Y") if s.expiry_date else "no end date"
+            return {"allowed": True, "reason": f"Active plan with ITL AI: {s.plan_name} (until {until})."}
+    return {"allowed": False, "reason": "No active plan that includes ITL AI."}
+
+
 def get_user_detail(db: Session, user_id: int) -> dict:
     user = get_user(db, user_id)
-    subscription = (
+    now = datetime.utcnow()
+    all_subs = (
         db.query(Subscription)
         .filter(Subscription.user_id == user_id)
         .order_by(Subscription.created_at.desc(), Subscription.id.desc())
-        .first()
+        .all()
     )
+    live = [s for s in all_subs if s.status == "active" and s.expiry_date and s.expiry_date > now]
+    live.sort(key=lambda s: s.expiry_date, reverse=True)
+    # Current = the live plan that ends last; with none live, the most recently created.
+    subscription = live[0] if live else (all_subs[0] if all_subs else None)
+
+    access_until = {}
+    for product in (product_service.ITL_AI, product_service.BRIDGE):
+        ends = [s.expiry_date for s in live if product in product_service.products_of(s)]
+        access_until[product] = max(ends) if ends else None
+
     payment = (
         db.query(Payment)
         .filter(Payment.user_id == user_id)
@@ -523,6 +581,8 @@ def get_user_detail(db: Session, user_id: int) -> dict:
         "city": user.city,
         "state": user.state,
         "pin_code": user.pin_code,
+        "is_founder_member": bool(getattr(user, "is_founder_member", False)),
+        "founder_details": getattr(user, "founder_details", None),
         "plan": subscription.plan_name if subscription else getattr(user, "plan", None),
         "status": user.status,
         "is_admin": user.is_admin,
@@ -533,14 +593,12 @@ def get_user_detail(db: Session, user_id: int) -> dict:
         "created_at": user.created_at,
         "updated_at": getattr(user, "updated_at", None),
         "subscription": _subscription_summary(subscription),
-        "subscription_history": [
-            _subscription_summary(item)
-            for item in db.query(Subscription)
-            .filter(Subscription.user_id == user_id)
-            .order_by(Subscription.created_at.desc(), Subscription.id.desc())
-            .limit(50)
-            .all()
-        ],
+        # Every live plan (a customer can hold several), each with its own end date, and the
+        # final date each product stays available until.
+        "active_subscriptions": [_subscription_summary(s) for s in live],
+        "access_until": access_until,
+        "workspace_access": _workspace_access(db, user, live),
+        "subscription_history": [_subscription_summary(item) for item in all_subs[:50]],
         "payment": _payment_summary(payment),
         "ai_usage": _ai_summary(ai_usage),
     }
@@ -575,6 +633,8 @@ def update_user(db: Session, user_id: int, payload: UserUpdate, admin_id: int):
         "status",
         "is_admin",
         "is_staff",
+        "is_founder_member",
+        "founder_details",
     }
 
     invalid_fields = set(data) - editable_fields
@@ -663,26 +723,105 @@ def suspend_user(db: Session, user_id: int, admin_id: int, reason: Optional[str]
     return {"success": True, "message": "User suspended successfully"}
 
 
+def _hard_delete_user(db: Session, user: User) -> None:
+    """Remove the user and everything that only belongs to them. Only used when they have no
+    payments or bills (those are accounting records and must stay)."""
+    from app.models.bridge_connection import BridgeConnection, BridgeConnectorBlock
+    from app.models.bill import Bill
+    from app.models.checkout_otp import CheckoutOtp
+    from app.models.coupon import Coupon, CouponRedemption
+    from app.models.password_reset_otp import PasswordResetOtp
+    from app.models.session import AuthSession
+    from app.models.user_preferences import UserPreferences
+    from app.models.ai import AIConversation
+
+    uid = user.id
+    # Their conversations (messages, attachments and feedback go with them via ON DELETE CASCADE).
+    db.query(AIConversation).filter(AIConversation.user_id == uid).delete(synchronize_session=False)
+    for model in (Subscription, AIUsageLimit, UserPreferences, PasswordResetOtp, BridgeConnection,
+                  BridgeConnectorBlock, AuthSession, CouponRedemption):
+        col = getattr(model, "user_id", None)
+        if col is not None:
+            db.query(model).filter(col == uid).delete(synchronize_session=False)
+    db.query(CheckoutOtp).filter(func.lower(CheckoutOtp.email) == (user.email or "").lower()).delete(synchronize_session=False)
+
+    # Places where THIS user was recorded as the person who did something: keep those rows, drop the link.
+    from app.models.audit_log import AuditLog as _Audit
+    for model, col in (
+        (_Audit, "actor_id"), (Subscription, "created_by_admin_id"), (Subscription, "salesman_id"),
+        (Payment, "salesman_id"), (Payment, "recorded_by_admin_id"), (Bill, "created_by_admin_id"),
+        (Bill, "salesman_id"), (Coupon, "created_by_admin_id"),
+    ):
+        db.query(model).filter(getattr(model, col) == uid).update({col: None}, synchronize_session=False)
+
+    db.delete(user)
+
+
 def delete_user(db: Session, user_id: int, admin_id: int, reason: Optional[str] = None):
+    """
+    Deleting a user frees their email address straight away, so the same person can register again.
+
+    * No payments or bills -> the user and their data are removed from the database.
+    * Has payments / GST bills -> those are accounting records and must be kept, so the account is
+      anonymised instead: marked DELETED, login disabled, email changed to a placeholder.
+    """
+    import secrets
+
+    from app.models.bill import Bill
+
     user = get_user(db, user_id)
-    previous = {"status": user.status, "deleted_at": str(user.deleted_at) if user.deleted_at else None}
-    user.status = "DELETED"
-    user.deleted_at = datetime.utcnow()
-    user.updated_at = datetime.utcnow()
+    if user.id == admin_id:
+        raise HTTPException(400, "You can't delete your own account.")
+
+    original_email = user.email
+    previous = {"status": user.status, "email": original_email, "name": user.name}
+    has_records = (
+        db.query(Payment.id).filter(Payment.user_id == user_id).first() is not None
+        or db.query(Bill.id).filter(Bill.user_id == user_id).first() is not None
+    )
+
+    removed = False
+    if not has_records:
+        try:
+            with db.begin_nested():
+                _hard_delete_user(db, user)
+            removed = True
+        except Exception:  # an unexpected link we didn't clear — fall back to anonymising
+            db.expire_all()
+            user = get_user(db, user_id)
+
+    if not removed:
+        now = datetime.utcnow()
+        user.status = "DELETED"
+        user.deleted_at = now
+        user.updated_at = now
+        user.email = f"deleted-{user.id}-{original_email}"[:255]
+        user.password = hash_password(secrets.token_hex(24))  # nobody can sign in to it
+        user.is_admin = False
+        user.is_staff = False
+        for s in db.query(Subscription).filter(Subscription.user_id == user_id, Subscription.status == "active"):
+            s.status = "cancelled"
+            s.notes = (f"{s.notes}\n" if s.notes else "") + "Account deleted."
 
     log_action(
         db,
         actor_id=admin_id,
         action="user.deleted",
         target_type="user",
-        target_id=user.id,
+        target_id=user_id,
         previous_value=previous,
-        new_value={"status": user.status, "deleted_at": str(user.deleted_at)},
+        new_value={"removed_from_database": removed, "kept_for_billing_records": not removed},
         reason=reason,
     )
     db.commit()
 
-    return {"success": True, "message": "User deleted successfully"}
+    if removed:
+        bridge_service.safe_revoke(user_id)  # also drop their access on the AI servers
+        return {"success": True, "message": "User deleted and removed from the database."}
+    return {
+        "success": True,
+        "message": "User deleted. Their payments and bills are kept for your records, so the account was anonymised — the email address is free to use again.",
+    }
 
 
 def get_user_history(db: Session, user_id: int, page: int = 1, limit: int = 50):

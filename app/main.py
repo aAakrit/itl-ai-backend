@@ -92,6 +92,11 @@ with engine.begin() as _conn:
                ELSE 1 END
            WHERE term_years IS NULL""",
         "UPDATE payments SET term_years = 1 WHERE term_years IS NULL",
+        "ALTER TABLE users ADD COLUMN IF NOT EXISTS is_founder_member BOOLEAN NOT NULL DEFAULT FALSE",
+        "ALTER TABLE users ADD COLUMN IF NOT EXISTS founder_details TEXT",
+        "ALTER TABLE subscriptions ADD COLUMN IF NOT EXISTS salesman_id INTEGER REFERENCES users(id)",
+        # A deleted user must not keep blocking their email address: free it (idempotent).
+        "UPDATE users SET email = 'deleted-' || id || '-' || email WHERE status = 'DELETED' AND email NOT LIKE 'deleted-%'",
     ):
         _conn.exec_driver_sql(_sql)
 

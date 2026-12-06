@@ -53,3 +53,15 @@ def my_access(user: User = Depends(get_current_user), db: Session = Depends(get_
         "is_admin": bool(user.is_admin),
         "is_staff": bool(user.is_staff),
     }
+
+
+@router.get("/plans")
+def my_plans(user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    """The signed-in customer's plan for each product — for the account page.
+    Each product shows the final date across ALL their active plans, and lists those plans."""
+    return {
+        "itl_ai": subscription_service.product_plan_summary(db, user.id, "itl_ai"),
+        "itl_bridge_ai": subscription_service.product_plan_summary(db, user.id, "itl_bridge_ai"),
+        "is_admin": bool(user.is_admin),
+        "is_staff": bool(user.is_staff),
+    }

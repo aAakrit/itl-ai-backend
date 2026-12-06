@@ -23,6 +23,9 @@ class UserUpdate(BaseModel):
     is_admin: Optional[bool] = None
     is_staff: Optional[bool] = None
 
+    is_founder_member: Optional[bool] = None
+    founder_details: Optional[str] = None
+
     # Admin-triggered password reset. Never returned by any endpoint —
     # write-only. Hashed before storage; excluded from the audit log's
     # before/after value dump (see admin_user.update_user).

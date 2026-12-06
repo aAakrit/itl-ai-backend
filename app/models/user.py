@@ -1,6 +1,6 @@
 from datetime import datetime
 
-from sqlalchemy import Boolean, Column, DateTime, Integer, String
+from sqlalchemy import Boolean, Column, DateTime, Integer, String, Text
 from app.db import Base
 
 
@@ -53,3 +53,7 @@ class User(Base):
     signup_source = Column(String(30), nullable=True, index=True)
 
     deleted_at = Column(DateTime, nullable=True)
+
+    # Founder member (shown in the admin list and in the user-details download)
+    is_founder_member = Column(Boolean, default=False, nullable=False, server_default="false")
+    founder_details = Column(Text, nullable=True)
