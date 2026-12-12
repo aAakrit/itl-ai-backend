@@ -30,6 +30,8 @@ from sqlalchemy import (
     Numeric,
     ForeignKey,
     Text,
+    Index,
+    text,
 )
 from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.orm import relationship
@@ -39,6 +41,15 @@ from app.db import Base
 
 class Subscription(Base):
     __tablename__ = "subscriptions"
+    __table_args__ = (
+        # One subscription per customer: any number of cancelled rows (history), at most one other.
+        Index(
+            "uq_one_subscription_per_user",
+            "user_id",
+            unique=True,
+            postgresql_where=text("status <> 'cancelled'"),
+        ),
+    )
 
     id = Column(Integer, primary_key=True, index=True)
 

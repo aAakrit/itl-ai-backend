@@ -114,6 +114,30 @@ def get_users(
     )
 
 
+@router.get("/filter-options")
+def filter_options(
+    state: Optional[str] = None,
+    admin: User = Depends(require_admin),
+    db: Session = Depends(get_db),
+):
+    """Cities (optionally only those in `state`) and states that actually exist among the users —
+    drives the City suggestions and the State list in the user filters."""
+    from sqlalchemy import func
+
+    def distinct(column, *conditions):
+        counts: dict[str, dict[str, int]] = {}
+        for (value,) in db.query(column).filter(column.isnot(None), column != "", *conditions).all():
+            clean = " ".join(value.split())
+            if clean:
+                counts.setdefault(clean.lower(), {}).setdefault(clean, 0)
+                counts[clean.lower()][clean] += 1
+        # one entry per name, written the way most users typed it
+        return sorted((max(v, key=v.get) for v in counts.values()), key=str.lower)
+
+    conditions = [func.lower(User.state) == state.strip().lower()] if state and state.strip() else []
+    return {"cities": distinct(User.city, *conditions)[:1000], "states": distinct(User.state)}
+
+
 @router.get("/{user_id}")
 def get_user(
     user_id: int,

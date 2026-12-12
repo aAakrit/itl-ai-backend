@@ -39,6 +39,8 @@ def _current_subscription_subquery(db: Session):
             case((is_live, 0), else_=1),
             # Several live plans: show the one that ends last. Otherwise the most recently created.
             case((is_live, Subscription.expiry_date), else_=None).desc().nullslast(),
+            # Not live: the customer's one non-cancelled subscription (e.g. an expired one) beats cancelled history.
+            case((Subscription.status == "cancelled", 1), else_=0),
             Subscription.created_at.desc(),
             Subscription.id.desc(),
         ),
@@ -553,8 +555,11 @@ def get_user_detail(db: Session, user_id: int) -> dict:
     )
     live = [s for s in all_subs if s.status == "active" and s.expiry_date and s.expiry_date > now]
     live.sort(key=lambda s: s.expiry_date, reverse=True)
-    # Current = the live plan that ends last; with none live, the most recently created.
-    subscription = live[0] if live else (all_subs[0] if all_subs else None)
+    # Current = the live plan that ends last; with none live, the newest one that isn't cancelled
+    # (the customer's one subscription, e.g. an expired one), else the newest cancelled one.
+    subscription = live[0] if live else next(
+        (s for s in all_subs if s.status != "cancelled"), all_subs[0] if all_subs else None
+    )
 
     access_until = {}
     for product in (product_service.ITL_AI, product_service.BRIDGE):

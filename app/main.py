@@ -100,6 +100,22 @@ with engine.begin() as _conn:
     ):
         _conn.exec_driver_sql(_sql)
 
+# One subscription per customer (cancelled rows are history). Existing databases get the index here;
+# if duplicate live subscriptions are still present the index can't be built — it is logged and the
+# service-level check still applies. Run app/scripts/one_subscription_per_user.sql first to clean them up.
+try:
+    with engine.begin() as _conn:
+        _conn.exec_driver_sql(
+            "CREATE UNIQUE INDEX IF NOT EXISTS uq_one_subscription_per_user "
+            "ON subscriptions (user_id) WHERE status <> 'cancelled'"
+        )
+except Exception as _e:  # noqa: BLE001
+    import logging as _logging
+
+    _logging.getLogger(__name__).error(
+        "Couldn't create uq_one_subscription_per_user (duplicate live subscriptions still exist?): %s", _e
+    )
+
 # Emails are case-insensitive. Lower-case existing addresses where that can't collide with another
 # account, then enforce uniqueness on lower(email). If two accounts already differ only by case the
 # index can't be created — it's logged, and those duplicates need merging by hand (see CHANGES notes).

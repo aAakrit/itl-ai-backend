@@ -12,6 +12,7 @@ from typing import Optional
 
 from fastapi import HTTPException
 from sqlalchemy import and_, or_
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from app.models.subscription import Subscription
@@ -27,35 +28,34 @@ TWO_PLACES = Decimal("0.01")
 DEMO_PLAN_ID = "demo"
 
 
-def _active_unexpired(db: Session, user_id: int, now: Optional[datetime] = None) -> list:
-    now = now or datetime.utcnow()
-    return (
-        db.query(Subscription)
-        .filter(
-            Subscription.user_id == user_id,
-            Subscription.status == "active",
-            or_(Subscription.expiry_date.is_(None), Subscription.expiry_date > now),
-        )
-        .all()
-    )
-
-
 def _end_of(sub: Subscription) -> datetime:
     return sub.expiry_date or datetime.max
 
 
-def end_demo_subscriptions(db: Session, user_id: int, reason: str) -> int:
-    """Cancel any live demo subscription (called when the customer buys a real plan). No commit."""
-    now = datetime.utcnow()
-    ended = 0
-    for s in _active_unexpired(db, user_id, now):
-        if s.plan_id == DEMO_PLAN_ID:
-            s.status = "cancelled"
-            s.expiry_date = min(s.expiry_date, now) if s.expiry_date else now
-            s.notes = (f"{s.notes}\n" if s.notes else "") + reason
-            s.updated_at = now
-            ended += 1
-    return ended
+def current_subscription(db: Session, user_id: int, exclude_id: Optional[int] = None) -> Optional[Subscription]:
+    """The customer's one subscription: the newest row that is not cancelled.
+
+    ONE SUBSCRIPTION PER CUSTOMER: renewals, upgrades, demo -> paid and admin edits all change this
+    row in place (dates, amount, products). Cancelled rows are kept only as history, so a customer
+    can have many cancelled rows but at most one non-cancelled row. A partial unique index on
+    subscriptions(user_id) WHERE status <> 'cancelled' enforces the same rule in the database.
+    """
+    query = db.query(Subscription).filter(Subscription.user_id == user_id, Subscription.status != "cancelled")
+    if exclude_id is not None:
+        query = query.filter(Subscription.id != exclude_id)
+    return query.order_by(Subscription.id.desc()).first()
+
+
+def ensure_no_other_subscription(db: Session, user_id: int, exclude_id: Optional[int] = None) -> None:
+    other = current_subscription(db, user_id, exclude_id)
+    if other:
+        raise HTTPException(
+            status_code=409,
+            detail=(
+                f"This customer already has a subscription (#{other.id}, {other.plan_name}). "
+                "A customer can only have one subscription — edit that one instead of adding another."
+            ),
+        )
 
 
 def validate_salesman(db: Session, salesman_id: Optional[int]) -> Optional[int]:
@@ -214,11 +214,13 @@ def activate_purchase(
     """
     Grants what a paid purchase bought. Does NOT commit (the caller's transaction does).
 
-    * Same products already active  -> renewal: that subscription's expiry moves
-      forward by the purchased term (counting from its current expiry).
-    * Active subscription with fewer products (ITL AI -> ITL AI + Bridge) -> upgrade:
-      the new subscription replaces it (no proration).
-    * Otherwise -> a new subscription starting now.
+    A customer has ONE subscription, so this changes it in place (or creates it if they have none):
+
+    * Same products, still live            -> renewal: expiry moves forward by the purchased
+      term (counting from its current expiry).
+    * Fewer products (ITL AI -> ITL AI + Bridge), a demo, or a lapsed/suspended plan
+                                           -> a fresh term from now (no proration).
+    * No subscription yet                  -> a new one starting now.
 
     `plan`: plan_id, plan_name, products, term_years, billing_cycle.
     `amounts`: base_price, gst_rate, gst_amount, payable_amount (what was paid).
@@ -228,13 +230,6 @@ def activate_purchase(
     term = int(plan["term_years"])
     wanted = set(products)
 
-    # A demo ends the moment a real plan is bought.
-    end_demo_subscriptions(db, user_id, f"Demo ended — customer purchased {plan['plan_name']}.")
-
-    actives = [s for s in _active_unexpired(db, user_id, now) if s.plan_id != DEMO_PLAN_ID]
-    actives.sort(key=_end_of, reverse=True)
-
-    same = next((s for s in actives if set(product_service.products_of(s)) == wanted), None)
     snapshot = {
         "plan_id": plan["plan_id"],
         "plan_name": plan["plan_name"],
@@ -247,22 +242,8 @@ def activate_purchase(
         "payable_amount": amounts["payable_amount"],
     }
 
-    if same:
-        base = same.expiry_date if same.expiry_date and same.expiry_date > now else now
-        same.expiry_date = product_service.add_years(base, term)
-        for key, value in snapshot.items():
-            setattr(same, key, value)
-        same.updated_at = datetime.utcnow()
-        if notes:
-            same.notes = f"{same.notes}\n{notes}" if same.notes else notes
-        db.flush()
-        sub = same
-    else:
-        for old in actives:
-            if set(product_service.products_of(old)) < wanted:
-                old.status = "cancelled"
-                old.notes = (f"{old.notes}\n" if old.notes else "") + f"Superseded by upgrade to {plan['plan_name']}."
-                old.updated_at = datetime.utcnow()
+    existing = current_subscription(db, user_id)
+    if existing is None:
         sub = Subscription(
             user_id=user_id,
             status="active",
@@ -274,7 +255,44 @@ def activate_purchase(
             **snapshot,
         )
         db.add(sub)
-        db.flush()
+    else:
+        # The customer already has their one subscription: change it in place (same row, so the
+        # MCP / Bridge record just gets a new end date instead of a different plan).
+        have = set(product_service.products_of(existing))
+        is_demo = existing.plan_id == DEMO_PLAN_ID
+        live = existing.status == "active" and (existing.expiry_date is None or existing.expiry_date > now)
+
+        if is_demo or not live or have < wanted:
+            # Demo -> paid, a lapsed/suspended plan being bought again, or an upgrade
+            # (ITL AI -> ITL AI + Bridge): a fresh term from now, no proration.
+            existing.start_date = now
+            existing.expiry_date = product_service.add_years(now, term)
+            if admin_id is not None:
+                existing.created_by_admin_id = admin_id
+        else:
+            # Renewal: the purchased term is added on top of the current end date.
+            base = existing.expiry_date if existing.expiry_date and existing.expiry_date > now else now
+            existing.expiry_date = product_service.add_years(base, term)
+            if not wanted >= have:
+                # Neither the same nor a superset (e.g. a legacy Bridge-only plan buying ITL AI):
+                # nobody loses access they already had.
+                snapshot["products"] = product_service.normalize(have | wanted)
+
+        for key, value in snapshot.items():
+            setattr(existing, key, value)
+        existing.status = "active"
+        existing.source = source
+        existing.updated_at = datetime.utcnow()
+        extra = []
+        if is_demo:
+            extra.append(f"Demo ended — customer purchased {plan['plan_name']}.")
+        if notes:
+            extra.append(notes)
+        if extra:
+            existing.notes = "\n".join(([existing.notes] if existing.notes else []) + extra)
+        sub = existing
+
+    db.flush()
 
     user = db.query(User).filter(User.id == user_id).first()
     if user:
@@ -288,6 +306,9 @@ def create_manual(db: Session, admin_id: int, payload) -> Subscription:
     user = db.query(User).filter(User.id == payload.user_id).first()
     if not user:
         raise HTTPException(status_code=404, detail="User not found.")
+
+    # One subscription per customer: edit the existing one (plan, products, dates, amount) instead.
+    ensure_no_other_subscription(db, payload.user_id)
 
     is_demo = payload.plan_id == DEMO_PLAN_ID
     if is_demo:
@@ -320,25 +341,11 @@ def create_manual(db: Session, admin_id: int, payload) -> Subscription:
         }
 
     start = payload.override_start_date
-    if start is None and getattr(payload, "start_after_current", False) and not is_demo:
-        # Stack: begin when the customer's current plan(s) for the same product(s) end.
-        wanted = set(products)
-        ends = [
-            s.expiry_date
-            for s in _active_unexpired(db, payload.user_id)
-            if s.plan_id != DEMO_PLAN_ID and s.expiry_date and wanted & set(product_service.products_of(s))
-        ]
-        if ends:
-            start = max(ends)
     start = start or datetime.utcnow()
     expiry = payload.override_expiry_date or product_service.add_years(start, pricing["term_years"])
     if expiry <= start:
         raise HTTPException(status_code=400, detail="The end date must be after the start date.")
     salesman_id = validate_salesman(db, getattr(payload, "salesman_id", None))
-
-    if not is_demo:
-        # A real plan ends any demo the customer is on.
-        end_demo_subscriptions(db, payload.user_id, f"Demo ended — {pricing['plan_name']} added by an admin.")
 
     sub = Subscription(
         user_id=payload.user_id,
@@ -374,7 +381,12 @@ def create_manual(db: Session, admin_id: int, payload) -> Subscription:
         reason=payload.notes,
     )
 
-    db.commit()
+    try:
+        db.commit()
+    except IntegrityError:
+        # Two admins added a subscription for the same customer at the same moment.
+        db.rollback()
+        raise HTTPException(status_code=409, detail="This customer already has a subscription — edit that one instead.")
     db.refresh(sub)
     bridge_service.sync_subscription(db, sub)
     return sub
@@ -392,6 +404,8 @@ def update(db: Session, admin_id: int, subscription_id: int, payload) -> Subscri
     }
 
     data = payload.dict(exclude_unset=True, exclude={"reason"})
+    if sub.status == "cancelled" and data.get("status") not in (None, "cancelled"):
+        ensure_no_other_subscription(db, sub.user_id, exclude_id=sub.id)
     if "salesman_id" in data:
         data["salesman_id"] = validate_salesman(db, data["salesman_id"])
 
@@ -442,6 +456,8 @@ def update(db: Session, admin_id: int, subscription_id: int, payload) -> Subscri
 
 def extend(db: Session, admin_id: int, subscription_id: int, days: int, reason: Optional[str]) -> Subscription:
     sub = get(db, subscription_id)
+    if sub.status == "cancelled":
+        ensure_no_other_subscription(db, sub.user_id, exclude_id=sub.id)
     previous_expiry = sub.expiry_date
 
     base = sub.expiry_date if sub.expiry_date and sub.expiry_date > datetime.utcnow() else datetime.utcnow()
@@ -471,6 +487,8 @@ def extend(db: Session, admin_id: int, subscription_id: int, days: int, reason: 
 def set_status(db: Session, admin_id: int, subscription_id: int, status: str, reason: Optional[str]) -> Subscription:
     """Shared implementation for suspend / cancel / activate."""
     sub = get(db, subscription_id)
+    if sub.status == "cancelled" and status != "cancelled":
+        ensure_no_other_subscription(db, sub.user_id, exclude_id=sub.id)
     previous_status = sub.status
     sub.status = status
     sub.updated_at = datetime.utcnow()
