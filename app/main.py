@@ -21,6 +21,7 @@ from app.models.coupon import Coupon, CouponRedemption
 from app.models.bill import Bill, BillSequence
 from app.models.checkout_otp import CheckoutOtp
 from app.models.bridge_connection import BridgeConnection, BridgeConnectorBlock
+from app.models.bridge_usage import BridgeUsageDaily  # noqa: F401 — registers the table
 
 # Routes
 from app.routes.auth import router as auth_router
@@ -99,6 +100,17 @@ with engine.begin() as _conn:
         "UPDATE users SET email = 'deleted-' || id || '-' || email WHERE status = 'DELETED' AND email NOT LIKE 'deleted-%%'",
     ):
         _conn.exec_driver_sql(_sql)
+
+# audit_logs.user_id: which customer an entry is about (powers Users > View > Activity). Run
+# app/scripts/backfill_audit_log_user_id.sql once to fill it for entries written before this column existed.
+try:
+    with engine.begin() as _conn:
+        _conn.exec_driver_sql("ALTER TABLE audit_logs ADD COLUMN IF NOT EXISTS user_id INTEGER")
+        _conn.exec_driver_sql("CREATE INDEX IF NOT EXISTS ix_audit_logs_user_id ON audit_logs (user_id)")
+except Exception as _e:  # noqa: BLE001
+    import logging as _logging
+
+    _logging.getLogger(__name__).error("Couldn't add audit_logs.user_id: %s", _e)
 
 # One subscription per customer (cancelled rows are history). Existing databases get the index here;
 # if duplicate live subscriptions are still present the index can't be built — it is logged and the
@@ -210,3 +222,7 @@ async def start_bridge_resync():
     # subscription (idempotent), repairing anything a payment hook missed.
     if bridge_service.configured_connectors():
         asyncio.create_task(bridge_service.nightly_resync_loop())
+        # Keeps every customer's ITL Bridge AI usage history (the servers only report "today").
+        from app.services import usage_service
+
+        asyncio.create_task(usage_service.usage_loop())

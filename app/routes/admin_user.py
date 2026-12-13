@@ -14,6 +14,7 @@ from app.schemas.admin_user import UserUpdate
 from app.services import admin_user as service
 from app.services import admin_conversation_service
 from app.services import user_export_service
+from app.services import usage_service
 
 router = APIRouter(
     prefix="/admin/users",
@@ -196,6 +197,18 @@ def get_user_history(
     db: Session = Depends(get_db),
 ):
     return service.get_user_history(db, user_id, page, limit)
+
+
+@router.get("/{user_id}/usage")
+def get_user_usage(
+    user_id: int,
+    days: int = Query(90, ge=7, le=3650, description="How many recent days of daily history to return."),
+    admin: User = Depends(require_admin),
+    db: Session = Depends(get_db),
+):
+    """Users > View > AI Usage: ITL Bridge AI usage (live today + saved history) and website AI usage."""
+    service.get_user(db, user_id)
+    return usage_service.user_usage(db, user_id, days)
 
 
 @router.get("/{user_id}/conversations")

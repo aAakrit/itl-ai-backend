@@ -36,6 +36,11 @@ class AuditLog(Base):
     target_type = Column(String(50), nullable=False, index=True)
     target_id = Column(Integer, nullable=False, index=True)
 
+    # The customer this entry is about, whatever it targets (their subscription, a payment, a bill...),
+    # so a user's Activity tab can list everything that happened to them. Plain column, not a foreign key:
+    # entries must outlive the user they describe. Null for entries not about one customer.
+    user_id = Column(Integer, nullable=True, index=True)
+
     previous_value = Column(JSONB, nullable=True)
     new_value = Column(JSONB, nullable=True)
     reason = Column(Text, nullable=True)

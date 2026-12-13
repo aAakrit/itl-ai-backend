@@ -73,6 +73,12 @@ BRIDGE_HANDOFF_SECRET = os.getenv("BRIDGE_HANDOFF_SECRET", "")
 # Bridge user ids must be unique across both ITL websites: "com:<id>" for
 # incometaxlibrary.com users, "in:<id>" for incometaxlibrary.in users.
 BRIDGE_USER_PREFIX = os.getenv("BRIDGE_USER_PREFIX", "in")
+
+# Timezone in which the Bridge servers reset their daily counters — usage history is bucketed by this
+# day. Confirm with the Bridge server's owner; a wrong value only shifts which day a count lands on.
+BRIDGE_USAGE_TZ = os.getenv("BRIDGE_USAGE_TZ", "Asia/Kolkata")
+# How often the collector reads every customer's counters (minutes).
+BRIDGE_USAGE_POLL_MINUTES = int(os.getenv("BRIDGE_USAGE_POLL_MINUTES", "60"))
 # JSON object mapping this app's pricing plan -> Bridge plan code, e.g.
 # {"pro:yearly": "bridge_yearly", "enterprise": "bundle_yearly"}. Keys are
 # "<plan_id>:<billing_cycle>" (checked first) or just "<plan_id>". A plan

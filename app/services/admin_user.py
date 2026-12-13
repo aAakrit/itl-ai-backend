@@ -7,6 +7,7 @@ from sqlalchemy.orm import Session, aliased
 
 from app.models.ai_usage import AIUsageLimit
 from app.models.audit_log import AuditLog
+from app.models.bill import Bill
 from app.models.payment import Payment
 from app.models.subscription import Subscription
 from app.models.user import User
@@ -743,8 +744,10 @@ def _hard_delete_user(db: Session, user: User) -> None:
     uid = user.id
     # Their conversations (messages, attachments and feedback go with them via ON DELETE CASCADE).
     db.query(AIConversation).filter(AIConversation.user_id == uid).delete(synchronize_session=False)
+    from app.models.bridge_usage import BridgeUsageDaily
+
     for model in (Subscription, AIUsageLimit, UserPreferences, PasswordResetOtp, BridgeConnection,
-                  BridgeConnectorBlock, AuthSession, CouponRedemption):
+                  BridgeConnectorBlock, BridgeUsageDaily, AuthSession, CouponRedemption):
         col = getattr(model, "user_id", None)
         if col is not None:
             db.query(model).filter(col == uid).delete(synchronize_session=False)
@@ -829,14 +832,48 @@ def delete_user(db: Session, user_id: int, admin_id: int, reason: Optional[str] 
     }
 
 
+def _short(v) -> str:
+    text = "—" if v is None or v == "" else str(v)
+    return text if len(text) <= 60 else text[:57] + "…"
+
+
+def _summarise(previous: Optional[dict], new: Optional[dict], limit: int = 6) -> Optional[str]:
+    """One readable line for an audit entry: what changed (old -> new), or what was set."""
+    previous, new = previous or {}, new or {}
+    parts = []
+    for key in new:
+        label = key.replace("_", " ")
+        if key in previous:
+            if previous[key] != new[key]:
+                parts.append(f"{label}: {_short(previous[key])} → {_short(new[key])}")
+        else:
+            parts.append(f"{label}: {_short(new[key])}")
+    if not new:
+        parts = [f"{key.replace('_', ' ')}: {_short(value)}" for key, value in previous.items()]
+    if len(parts) > limit:
+        parts = parts[:limit] + [f"+{len(parts) - limit} more"]
+    return "; ".join(parts) or None
+
+
 def get_user_history(db: Session, user_id: int, page: int = 1, limit: int = 50):
+    """Everything recorded about this customer: actions on their account AND on their subscription,
+    payments, bills and ITL Bridge AI access (entries carry audit_logs.user_id; older entries are
+    matched through the ids of the customer's own subscriptions / payments / bills)."""
     get_user(db, user_id)
 
-    query = (
-        db.query(AuditLog)
-        .filter(AuditLog.target_type == "user", AuditLog.target_id == user_id)
-        .order_by(AuditLog.created_at.desc(), AuditLog.id.desc())
-    )
+    sub_ids = [r[0] for r in db.query(Subscription.id).filter(Subscription.user_id == user_id).all()]
+    pay_ids = [r[0] for r in db.query(Payment.id).filter(Payment.user_id == user_id).all()]
+    bill_ids = [r[0] for r in db.query(Bill.id).filter(Bill.user_id == user_id).all()]
+
+    linked = [
+        AuditLog.user_id == user_id,
+        and_(AuditLog.target_type == "user", AuditLog.target_id == user_id),
+    ]
+    for target_type, ids in (("subscription", sub_ids), ("payment", pay_ids), ("bill", bill_ids)):
+        if ids:
+            linked.append(and_(AuditLog.target_type == target_type, AuditLog.target_id.in_(ids)))
+
+    query = db.query(AuditLog).filter(or_(*linked)).order_by(AuditLog.created_at.desc(), AuditLog.id.desc())
 
     total = query.count()
     rows = query.offset((page - 1) * limit).limit(limit).all()
@@ -849,6 +886,7 @@ def get_user_history(db: Session, user_id: int, page: int = 1, limit: int = 50):
             for user in db.query(User).filter(User.id.in_(actor_ids)).all()
         }
 
+    labels = {"user": "Account", "subscription": "Subscription", "payment": "Payment", "bill": "Bill"}
     return {
         "items": [
             {
@@ -857,10 +895,12 @@ def get_user_history(db: Session, user_id: int, page: int = 1, limit: int = 50):
                 "action": row.action,
                 "performed_by": actors.get(row.actor_id),
                 "description": row.reason,
+                "summary": _summarise(row.previous_value, row.new_value),
                 "previous_value": row.previous_value,
                 "new_value": row.new_value,
                 "target_type": row.target_type,
                 "target_id": row.target_id,
+                "target_label": f"{labels.get(row.target_type, row.target_type.title())} #{row.target_id}" if row.target_id else None,
             }
             for row in rows
         ],

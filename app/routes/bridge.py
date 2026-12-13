@@ -26,6 +26,7 @@ from app.models.user import User
 from app.routes.auth import get_current_user, get_db, require_admin
 from app.services import bridge_service as bridge
 from app.services import subscription_service
+from app.services import usage_service
 from app.services import products as product_service
 from app.services.audit_service import log_action
 
@@ -136,6 +137,12 @@ def my_status(user: User = Depends(get_current_user), db: Session = Depends(get_
             links = bridge.get_connect_links(connector=key)
         except bridge.BridgeError:
             links = None
+        if status:
+            try:  # keep today's counters for the usage history; never let it affect the page
+                usage_service.record_status(db, user.id, key, status)
+                db.commit()
+            except Exception:  # noqa: BLE001
+                db.rollback()
         connectors.append(entry(key, status=status, links=links, error=error))
 
     return {"enabled": True, "has_access": True, "subscription": plan, "connectors": connectors}

@@ -52,6 +52,12 @@ class SubscriptionUpdate(BaseModel):
     auto_renew: Optional[bool] = None
     notes: Optional[str] = None
     reason: Optional[str] = Field(None, description="Required for the audit log entry on this change.")
+    # FINAL amount the customer pays, GST included. Base price and GST are worked out from it
+    # (CGST+SGST or IGST by the customer's state) — they are never typed in.
+    override_payable_amount: Optional[Decimal] = Field(None, ge=0)
+    # Issue a new bill (with its own payment record) for this renewal, for the amount above
+    # (or the subscription's current amount when no new amount is given).
+    issue_renewal_bill: Optional[bool] = None
 
 
 class SubscriptionExtend(BaseModel):
@@ -88,6 +94,8 @@ class SubscriptionResponse(BaseModel):
     notes: Optional[str]
     created_at: datetime
     updated_at: datetime
+    # Set only on the response of an edit that issued a renewal bill.
+    bill_number: Optional[str] = None
 
 
 # =============================================================================

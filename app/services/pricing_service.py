@@ -24,7 +24,7 @@ shown — the total is the same.
 
 import logging
 import re
-from decimal import Decimal
+from decimal import ROUND_DOWN, Decimal
 from typing import Optional
 
 from fastapi import HTTPException
@@ -62,6 +62,40 @@ def is_intra_state(state: Optional[str]) -> bool:
 
 def money(v) -> Decimal:
     return Decimal(str(v)).quantize(TWO_PLACES)
+
+
+def split_from_total(total, state: Optional[str]) -> dict:
+    """
+    Works backwards from the FINAL amount (GST included) an admin typed: returns the same shape as
+    tax_split(), with base + GST adding up to exactly `total`.
+
+    Normally a base price exists whose standard GST lands on the total to the paisa (then the result
+    is identical to tax_split(base)). About 1 total in 6 can't be reached that way because of
+    rounding; for those the base is total / 1.18 and the leftover paisa sit in the tax, so the
+    customer is still charged exactly what was typed.
+    """
+    total = money(total)
+    if total <= 0:
+        return tax_split(Decimal("0.00"), state)
+
+    guess = (total * Decimal("100") / (Decimal("100") + GST_RATE)).quantize(TWO_PLACES)
+    for step in (0, 1, -1, 2, -2, 3, -3, 4, -4, 5, -5, 6, -6):
+        base = guess + Decimal(step) * TWO_PLACES
+        if base > 0:
+            exact = tax_split(base, state)
+            if exact["payable_amount"] == total:
+                return exact
+
+    split = tax_split(guess, state)
+    tax = total - guess
+    if is_intra_state(state):
+        cgst = (tax / 2).quantize(TWO_PLACES, rounding=ROUND_DOWN)
+        sgst, igst = tax - cgst, Decimal("0.00")
+    else:
+        cgst = sgst = Decimal("0.00")
+        igst = tax
+    return {**split, "cgst_amount": cgst, "sgst_amount": sgst, "igst_amount": igst,
+            "gst_amount": tax, "base_price": guess, "payable_amount": total}
 
 
 def tax_split(taxable: Decimal, state: Optional[str]) -> dict:

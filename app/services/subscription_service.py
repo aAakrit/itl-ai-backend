@@ -377,6 +377,7 @@ def create_manual(db: Session, admin_id: int, payload) -> Subscription:
         action=f"subscription.created_{payload.source}",
         target_type="subscription",
         target_id=sub.id,
+        user_id=sub.user_id,
         new_value={"plan_id": sub.plan_id, "products": products, "status": sub.status, "expiry_date": str(sub.expiry_date)},
         reason=payload.notes,
     )
@@ -395,15 +396,20 @@ def create_manual(db: Session, admin_id: int, payload) -> Subscription:
 def update(db: Session, admin_id: int, subscription_id: int, payload) -> Subscription:
     sub = get(db, subscription_id)
     had_bridge = product_service.BRIDGE in product_service.products_of(sub)
+    previous_expiry = sub.expiry_date
     previous = {
         "status": sub.status,
         "plan_id": sub.plan_id,
         "products": product_service.products_of(sub),
         "expiry_date": str(sub.expiry_date),
         "start_date": str(sub.start_date),
+        "payable_amount": str(sub.payable_amount),
     }
 
     data = payload.dict(exclude_unset=True, exclude={"reason"})
+    # Final amount (GST included) typed by the admin, and whether to bill this renewal.
+    override_total = data.pop("override_payable_amount", None)
+    issue_bill = bool(data.pop("issue_renewal_bill", None))
     if sub.status == "cancelled" and data.get("status") not in (None, "cancelled"):
         ensure_no_other_subscription(db, sub.user_id, exclude_id=sub.id)
     if "salesman_id" in data:
@@ -431,8 +437,40 @@ def update(db: Session, admin_id: int, subscription_id: int, payload) -> Subscri
     for field, value in data.items():
         setattr(sub, field, value)
 
+    owner = db.query(User).filter(User.id == sub.user_id).first()
+    if override_total is not None:
+        # The admin types the final amount; base price and GST (CGST+SGST / IGST) are derived from it.
+        split = pricing_service.split_from_total(override_total, owner.state if owner else None)
+        sub.base_price = split["base_price"]
+        sub.gst_rate = split["gst_rate"]
+        sub.gst_amount = split["gst_amount"]
+        sub.payable_amount = split["payable_amount"]
+
+    bill_payment = None
+    if issue_bill:
+        amount = Decimal(sub.payable_amount or 0)
+        if amount <= 0:
+            db.rollback()
+            raise HTTPException(status_code=400, detail="Enter a final amount greater than zero to issue a bill.")
+        if owner is None:
+            db.rollback()
+            raise HTTPException(status_code=404, detail="User not found.")
+
     sub.updated_at = datetime.utcnow()
     db.flush()
+
+    if issue_bill:
+        from app.services import payment_service  # local import: payment_service imports this module
+
+        bill_payment = payment_service.create_renewal_payment(
+            db,
+            admin_id,
+            sub,
+            owner,
+            pricing_service.split_from_total(sub.payable_amount, owner.state),
+            period=_renewal_period(sub, previous_expiry, "start_date" in data),
+            notes=payload.reason or data.get("notes"),
+        )
 
     now_products = product_service.products_of(sub)
     log_action(
@@ -441,8 +479,17 @@ def update(db: Session, admin_id: int, subscription_id: int, payload) -> Subscri
         action="subscription.updated",
         target_type="subscription",
         target_id=sub.id,
+        user_id=sub.user_id,
         previous_value=previous,
-        new_value={"status": sub.status, "plan_id": sub.plan_id, "products": now_products, "expiry_date": str(sub.expiry_date)},
+        new_value={
+            "status": sub.status,
+            "plan_id": sub.plan_id,
+            "products": now_products,
+            "expiry_date": str(sub.expiry_date),
+            "payable_amount": str(sub.payable_amount),
+            "bill_number": bill_payment.invoice_number if bill_payment else None,
+            "payment_id": bill_payment.id if bill_payment else None,
+        },
         reason=payload.reason,
     )
 
@@ -451,7 +498,20 @@ def update(db: Session, admin_id: int, subscription_id: int, payload) -> Subscri
     if had_bridge and product_service.BRIDGE not in now_products:
         bridge_service.safe_revoke(sub.user_id, db)  # Bridge access was taken away
     bridge_service.sync_subscription(db, sub)
+    sub.bill_number = bill_payment.invoice_number if bill_payment else None  # transient, read by the response
     return sub
+
+
+def _renewal_period(sub: Subscription, previous_expiry: Optional[datetime], start_edited: bool) -> str:
+    """Text for the bill's 'period' column: the stretch of access this renewal pays for."""
+    if not sub.expiry_date:
+        return ""
+    now = datetime.utcnow()
+    if not start_edited and previous_expiry and sub.expiry_date > previous_expiry:
+        start = max(previous_expiry, now)  # extended: the new stretch begins where the old one ended (or today if it had lapsed)
+    else:
+        start = sub.start_date or now
+    return f"{start:%d-%b-%Y} to {sub.expiry_date:%d-%b-%Y}"
 
 
 def extend(db: Session, admin_id: int, subscription_id: int, days: int, reason: Optional[str]) -> Subscription:
@@ -473,6 +533,7 @@ def extend(db: Session, admin_id: int, subscription_id: int, days: int, reason: 
         action="subscription.extended",
         target_type="subscription",
         target_id=sub.id,
+        user_id=sub.user_id,
         previous_value={"expiry_date": str(previous_expiry)},
         new_value={"expiry_date": str(sub.expiry_date), "days": days},
         reason=reason,
@@ -500,6 +561,7 @@ def set_status(db: Session, admin_id: int, subscription_id: int, status: str, re
         action=f"subscription.{status}",
         target_type="subscription",
         target_id=sub.id,
+        user_id=sub.user_id,
         previous_value={"status": previous_status},
         new_value={"status": status},
         reason=reason,

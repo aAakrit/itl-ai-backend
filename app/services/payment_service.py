@@ -191,6 +191,7 @@ def record_cash_payment(db: Session, admin_id: int, payload: CashPaymentCreate) 
         action="payment.recorded_cash",
         target_type="payment",
         target_id=payment.id,
+        user_id=payment.user_id,
         new_value={
             "subscription_id": subscription.id,
             "amount": str(payment.payable_amount),
@@ -204,6 +205,53 @@ def record_cash_payment(db: Session, admin_id: int, payload: CashPaymentCreate) 
     db.refresh(payment)
 
     _after_success(db, payment)
+    return payment
+
+
+def create_renewal_payment(
+    db: Session,
+    admin_id: int,
+    sub: Subscription,
+    user: User,
+    split: dict,
+    *,
+    period: str = "",
+    notes: Optional[str] = None,
+) -> Payment:
+    """
+    Payment record + new bill for an admin-side renewal (dates and/or amount edited on the customer's
+    one subscription). Runs inside the caller's transaction — nothing is committed and no e-mail is sent.
+    """
+    plan = {
+        "plan_id": sub.plan_id,
+        "plan_name": sub.plan_name,
+        "products": product_service.products_of(sub),
+        "term_years": sub.term_years or 1,
+    }
+    try:
+        list_price = pricing_service.resolve_plan(db, sub.plan_id)["base_price"]
+    except HTTPException:  # e.g. a demo — there is no list price
+        list_price = split["base_price"]
+
+    payment = Payment(
+        user_id=user.id,
+        subscription_id=sub.id,
+        gateway="cash",
+        status="success",
+        order_id=f"CASH-{uuid.uuid4().hex[:16].upper()}",
+        salesman_id=sub.salesman_id,
+        price_override_reason=notes if split["base_price"] != list_price else None,
+        recorded_by_admin_id=admin_id,
+        payment_notes=notes,
+        paid_at=datetime.utcnow(),
+        gateway_response={"billing_cycle": sub.billing_cycle, "renewal": True, "period": period},
+        **_price_fields(plan, split, list_price, "salesman" if sub.salesman_id else "admin"),
+        **_customer_snapshot_from_user(user),
+    )
+    db.add(payment)
+    db.flush()
+    payment.receipt_number = f"RCPT-CASH-{payment.id:06d}"
+    bill_service.create_for_payment(db, payment, period=period)  # sets payment.invoice_number
     return payment
 
 
@@ -517,6 +565,7 @@ def finalize_paytm_payment(db: Session, order_id: str, status_response: dict) ->
             action="payment.paytm_success",
             target_type="payment",
             target_id=payment.id,
+            user_id=payment.user_id,
             new_value={"order_id": order_id, "subscription_id": subscription.id, "invoice_number": payment.invoice_number},
         )
         outcome = "success"
@@ -537,6 +586,7 @@ def finalize_paytm_payment(db: Session, order_id: str, status_response: dict) ->
             action="payment.amount_mismatch",
             target_type="payment",
             target_id=payment.id,
+            user_id=payment.user_id,
             new_value={"order_id": order_id, "expected": str(payment.payable_amount), "paytm_reported": mismatch_paid},
         )
         outcome = "mismatch"
@@ -549,6 +599,7 @@ def finalize_paytm_payment(db: Session, order_id: str, status_response: dict) ->
             action="payment.paytm_failed",
             target_type="payment",
             target_id=payment.id,
+            user_id=payment.user_id,
             new_value={"order_id": order_id, "reason": result_info.get("resultMsg")},
         )
     # else: still PENDING on Paytm's side — leave status as "pending" so a

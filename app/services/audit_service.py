@@ -24,8 +24,13 @@ def log_action(
     previous_value: Optional[dict[str, Any]] = None,
     new_value: Optional[dict[str, Any]] = None,
     reason: Optional[str] = None,
+    user_id: Optional[int] = None,
 ) -> AuditLog:
+    """`user_id` = the customer the entry is about. Defaults to the target when the target IS a user."""
+    if user_id is None and target_type == "user" and target_id:
+        user_id = target_id
     entry = AuditLog(
+        user_id=user_id,
         actor_id=actor_id,
         action=action,
         target_type=target_type,

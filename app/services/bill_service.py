@@ -108,7 +108,7 @@ def normalize_lines(lines: list[dict]) -> list[dict]:
     return out
 
 
-def compute_totals(lines: list[dict], rates: dict) -> dict:
+def compute_totals(lines: list[dict], rates: dict, tax_amounts: Optional[dict] = None) -> dict:
     before = sum((Decimal(line["amount"]) for line in lines), Decimal("0.00")).quantize(TWO_PLACES)
     if before <= 0:
         raise HTTPException(400, "The bill total must be greater than zero.")
@@ -123,6 +123,10 @@ def compute_totals(lines: list[dict], rates: dict) -> dict:
         return (before * rate / Decimal("100")).quantize(TWO_PLACES)
 
     cgst, sgst, igst = pct(cgst_rate), pct(sgst_rate), pct(igst_rate)
+    if tax_amounts is not None:
+        # Exact tax amounts decided elsewhere (e.g. an admin-typed final amount that can't be
+        # reproduced to the paisa from the rates alone) — the rates are still printed as usual.
+        cgst, sgst, igst = (_money(tax_amounts[k]) for k in ("cgst_amount", "sgst_amount", "igst_amount"))
     tax = cgst + sgst + igst
     after = before + tax
     return {
@@ -165,11 +169,12 @@ def create_bill(
     user_id: Optional[int] = None,
     payment_id: Optional[int] = None,
     commit: bool = True,
+    tax_amounts: Optional[dict] = None,
 ) -> Bill:
     customer = _clean_customer(data)
     lines = normalize_lines(data.get("lines"))
     before = sum((Decimal(line["amount"]) for line in lines), Decimal("0.00"))
-    totals = compute_totals(lines, _rates_for({**data, **customer}, before))
+    totals = compute_totals(lines, _rates_for({**data, **customer}, before), tax_amounts)
 
     bill_date = data.get("bill_date") or today_ist()
     fy = financial_year_of(bill_date)
@@ -281,12 +286,12 @@ def list_bills(
 # From a payment / for previews
 # --------------------------------------------------------------------------
 
-def subscription_line(plan_name: str, term_years: int, amount) -> dict:
+def subscription_line(plan_name: str, term_years: int, amount, period: str = "") -> dict:
     term = "One Year" if int(term_years) == 1 else f"{int(term_years)} Year"
     return {
         "particulars": f"{term} Subscription — {plan_name}",
         "hsn": SUBSCRIPTION_HSN,
-        "period": "",
+        "period": period,
         "amount": str(_money(amount)),
     }
 
@@ -298,7 +303,7 @@ def _payment_notes(payment: Payment) -> Optional[str]:
     return None
 
 
-def create_for_payment(db: Session, payment: Payment) -> Bill:
+def create_for_payment(db: Session, payment: Payment, *, period: str = "") -> Bill:
     """
     Tax invoice for a successful payment. Idempotent. Runs inside the caller's
     transaction (no commit) so the bill and the payment succeed or fail together.
@@ -309,11 +314,21 @@ def create_for_payment(db: Session, payment: Payment) -> Bill:
 
     paid_on = ((payment.paid_at or datetime.utcnow()) + timedelta(hours=5, minutes=30)).date()
     split = pricing_service.tax_split(Decimal(payment.base_price), payment.customer_state)
+    tax_amounts = None
     if split["payable_amount"] != Decimal(payment.payable_amount):
-        logger.warning(
-            "Bill for payment %s: recomputed total %s differs from charged %s",
-            payment.id, split["payable_amount"], payment.payable_amount,
-        )
+        # The charged total can't be rebuilt from the rates (e.g. an admin typed the final amount):
+        # use the exact split stored on the payment when it adds up to what was charged.
+        stored = (payment.cgst_amount, payment.sgst_amount, payment.igst_amount)
+        if all(v is not None for v in stored) and (
+            Decimal(payment.base_price) + sum((Decimal(v) for v in stored), Decimal("0.00"))
+            == Decimal(payment.payable_amount)
+        ):
+            tax_amounts = {"cgst_amount": stored[0], "sgst_amount": stored[1], "igst_amount": stored[2]}
+        else:
+            logger.warning(
+                "Bill for payment %s: recomputed total %s differs from charged %s",
+                payment.id, split["payable_amount"], payment.payable_amount,
+            )
 
     data = {
         "customer_name": payment.customer_name,
@@ -324,7 +339,7 @@ def create_for_payment(db: Session, payment: Payment) -> Bill:
         "customer_mobile": payment.customer_mobile,
         "customer_email": payment.customer_email,
         "customer_gstin": payment.customer_gstin,
-        "lines": [subscription_line(payment.plan_name, payment.term_years or 1, payment.base_price)],
+        "lines": [subscription_line(payment.plan_name, payment.term_years or 1, payment.base_price, period)],
         "cgst_rate": split["cgst_rate"], "sgst_rate": split["sgst_rate"], "igst_rate": split["igst_rate"],
         "bill_date": paid_on,
         "payment_ref": payment.gateway_txn_id or payment.order_id,
@@ -340,6 +355,7 @@ def create_for_payment(db: Session, payment: Payment) -> Bill:
         user_id=payment.user_id,
         payment_id=payment.id,
         commit=False,
+        tax_amounts=tax_amounts,
     )
     payment.invoice_number = bill.bill_number
     return bill

@@ -63,7 +63,7 @@ def get_bill(bill_id: int, admin: User = Depends(require_admin), db: Session = D
 @router.post("", response_model=BillResponse)
 def create_bill(payload: BillWrite, admin: User = Depends(require_admin), db: Session = Depends(get_db)):
     bill = service.create_bill(db, _data(payload), created_by=admin.id)
-    log_action(db, actor_id=admin.id, action="bill.created", target_type="bill", target_id=bill.id,
+    log_action(db, actor_id=admin.id, action="bill.created", target_type="bill", target_id=bill.id, user_id=bill.user_id,
                new_value={"bill_number": bill.bill_number, "total": str(bill.total_after_tax)})
     db.commit()
     return bill
@@ -72,7 +72,7 @@ def create_bill(payload: BillWrite, admin: User = Depends(require_admin), db: Se
 @router.put("/{bill_id}", response_model=BillResponse)
 def update_bill(bill_id: int, payload: BillWrite, admin: User = Depends(require_admin), db: Session = Depends(get_db)):
     bill = service.update_bill(db, bill_id, _data(payload))
-    log_action(db, actor_id=admin.id, action="bill.updated", target_type="bill", target_id=bill.id,
+    log_action(db, actor_id=admin.id, action="bill.updated", target_type="bill", target_id=bill.id, user_id=bill.user_id,
                new_value={"bill_number": bill.bill_number, "total": str(bill.total_after_tax)})
     db.commit()
     return bill
@@ -81,7 +81,7 @@ def update_bill(bill_id: int, payload: BillWrite, admin: User = Depends(require_
 @router.post("/{bill_id}/cancel", response_model=BillResponse)
 def cancel_bill(bill_id: int, payload: BillCancel, admin: User = Depends(require_admin), db: Session = Depends(get_db)):
     bill = service.cancel_bill(db, bill_id, payload.reason)
-    log_action(db, actor_id=admin.id, action="bill.cancelled", target_type="bill", target_id=bill.id,
+    log_action(db, actor_id=admin.id, action="bill.cancelled", target_type="bill", target_id=bill.id, user_id=bill.user_id,
                new_value={"bill_number": bill.bill_number}, reason=payload.reason)
     db.commit()
     return bill
