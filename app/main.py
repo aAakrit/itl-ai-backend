@@ -38,6 +38,7 @@ from app.routes.access import router as access_router
 from app.routes.admin_coupons import router as admin_coupons_router
 from app.routes.admin_bills import router as admin_bills_router
 from app.routes.admin_logs import router as admin_logs_router
+from app.routes.admin_dashboard import router as admin_dashboard_router
 from app.routes.bridge import router as bridge_router, admin_router as admin_bridge_router
 from app.services import bridge_service, payment_reconcile
 from app.models.ai import (
@@ -214,6 +215,7 @@ app.include_router(admin_coupons_router)
 app.include_router(admin_bills_router)
 app.include_router(admin_notification_router)
 app.include_router(admin_logs_router)
+app.include_router(admin_dashboard_router)
 app.include_router(bridge_router)
 app.include_router(admin_bridge_router)
 
