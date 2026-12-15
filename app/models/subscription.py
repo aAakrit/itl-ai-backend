@@ -82,6 +82,12 @@ class Subscription(Base):
 
     # online (Paytm) | manual | complimentary
     source = Column(String(20), nullable=False, default="online")
+    direct_sale = Column(
+        Boolean,
+        nullable=False,
+        default=False,
+        server_default=text("false")
+    )
 
     start_date = Column(DateTime, nullable=True)
     expiry_date = Column(DateTime, nullable=True, index=True)
