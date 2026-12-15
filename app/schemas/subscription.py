@@ -23,8 +23,10 @@ class SubscriptionCreateManual(BaseModel):
     billing_cycle: Optional[str] = None
     # Product access override (default: what the plan includes).
     products: Optional[list[str]] = None
-    # The salesman (staff member) this subscription is credited to.
+    # The salesman (staff member) this subscription is credited to. REQUIRED: send a salesman_id,
+    # or direct_sale=true for a sale with no salesman.
     salesman_id: Optional[int] = None
+    direct_sale: bool = False
     # If the customer already has an active plan with the same product(s), start this one when that ends.
     start_after_current: bool = False
 
@@ -45,6 +47,8 @@ class SubscriptionUpdate(BaseModel):
     billing_cycle: Optional[str] = None
     products: Optional[list[str]] = Field(None, description="Product access: itl_ai | itl_bridge_ai | both")
     salesman_id: Optional[int] = None
+    # The subscription must end up with a salesman OR direct_sale=true; saving without either is refused.
+    direct_sale: Optional[bool] = None
     status: Optional[str] = Field(None, regex="^(pending|active|suspended|cancelled|expired)$")
     start_date: Optional[datetime] = None
     expiry_date: Optional[datetime] = None
@@ -81,6 +85,7 @@ class SubscriptionResponse(BaseModel):
     products: Optional[list[str]] = None
     term_years: Optional[int] = None
     salesman_id: Optional[int] = None
+    direct_sale: bool = False
     base_price: Decimal
     gst_rate: Decimal
     gst_amount: Decimal

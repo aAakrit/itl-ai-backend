@@ -58,6 +58,42 @@ def ensure_no_other_subscription(db: Session, user_id: int, exclude_id: Optional
         )
 
 
+def require_salesman(salesman_id: Optional[int], direct_sale: bool) -> None:
+    """A salesman is mandatory: someone is credited, or the admin explicitly says it was a direct sale."""
+    if not salesman_id and not direct_sale:
+        raise HTTPException(
+            status_code=400,
+            detail="Salesman is required — pick a salesman, or choose “Direct sale (no salesman)”.",
+        )
+
+
+def _day(value: Optional[datetime]) -> Optional[str]:
+    return value.date().isoformat() if value else None
+
+
+def audit_snapshot(db: Session, sub: Subscription) -> dict:
+    """The fields shown as line items in the customer's subscription change history."""
+    if sub.salesman_id:
+        person = db.query(User).filter(User.id == sub.salesman_id).first()
+        salesman = person.name if person else f"Salesman #{sub.salesman_id}"
+    else:
+        salesman = "Direct sale (no salesman)" if sub.direct_sale else None
+    return {
+        "plan": sub.plan_name,
+        "products": product_service.products_of(sub),
+        "status": sub.status,
+        "start_date": _day(sub.start_date),
+        "expiry_date": _day(sub.expiry_date),
+        "renewal_date": _day(sub.renewal_date),
+        "base_price": str(sub.base_price),
+        "gst_amount": str(sub.gst_amount),
+        "payable_amount": str(sub.payable_amount),
+        "auto_renew": bool(sub.auto_renew),
+        "source": sub.source,
+        "salesman": salesman,
+    }
+
+
 def validate_salesman(db: Session, salesman_id: Optional[int]) -> Optional[int]:
     if salesman_id is None:
         return None
@@ -243,6 +279,7 @@ def activate_purchase(
     }
 
     existing = current_subscription(db, user_id)
+    before = audit_snapshot(db, existing) if existing is not None else None
     if existing is None:
         sub = Subscription(
             user_id=user_id,
@@ -293,6 +330,18 @@ def activate_purchase(
         sub = existing
 
     db.flush()
+
+    log_action(
+        db,
+        actor_id=admin_id,
+        action="subscription.purchased" if before is None else "subscription.renewed",
+        target_type="subscription",
+        target_id=sub.id,
+        user_id=user_id,
+        previous_value=before,
+        new_value=audit_snapshot(db, sub),
+        reason=notes,
+    )
 
     user = db.query(User).filter(User.id == user_id).first()
     if user:
@@ -346,6 +395,8 @@ def create_manual(db: Session, admin_id: int, payload) -> Subscription:
     if expiry <= start:
         raise HTTPException(status_code=400, detail="The end date must be after the start date.")
     salesman_id = validate_salesman(db, getattr(payload, "salesman_id", None))
+    direct_sale = bool(getattr(payload, "direct_sale", False)) and not salesman_id
+    require_salesman(salesman_id, direct_sale)
 
     sub = Subscription(
         user_id=payload.user_id,
@@ -364,6 +415,7 @@ def create_manual(db: Session, admin_id: int, payload) -> Subscription:
         expiry_date=expiry,
         created_by_admin_id=admin_id,
         salesman_id=salesman_id,
+        direct_sale=direct_sale,
         notes=payload.notes,
     )
     db.add(sub)
@@ -378,7 +430,7 @@ def create_manual(db: Session, admin_id: int, payload) -> Subscription:
         target_type="subscription",
         target_id=sub.id,
         user_id=sub.user_id,
-        new_value={"plan_id": sub.plan_id, "products": products, "status": sub.status, "expiry_date": str(sub.expiry_date)},
+        new_value=audit_snapshot(db, sub),
         reason=payload.notes,
     )
 
@@ -397,14 +449,7 @@ def update(db: Session, admin_id: int, subscription_id: int, payload) -> Subscri
     sub = get(db, subscription_id)
     had_bridge = product_service.BRIDGE in product_service.products_of(sub)
     previous_expiry = sub.expiry_date
-    previous = {
-        "status": sub.status,
-        "plan_id": sub.plan_id,
-        "products": product_service.products_of(sub),
-        "expiry_date": str(sub.expiry_date),
-        "start_date": str(sub.start_date),
-        "payable_amount": str(sub.payable_amount),
-    }
+    previous = audit_snapshot(db, sub)
 
     data = payload.dict(exclude_unset=True, exclude={"reason"})
     # Final amount (GST included) typed by the admin, and whether to bill this renewal.
@@ -414,6 +459,10 @@ def update(db: Session, admin_id: int, subscription_id: int, payload) -> Subscri
         ensure_no_other_subscription(db, sub.user_id, exclude_id=sub.id)
     if "salesman_id" in data:
         data["salesman_id"] = validate_salesman(db, data["salesman_id"])
+    if data.get("salesman_id"):
+        data["direct_sale"] = False  # a named salesman replaces "direct sale"
+    elif "salesman_id" in data and "direct_sale" not in data:
+        data["direct_sale"] = False  # cleared the salesman without saying "direct sale": caught just below
 
     if "plan_id" in data:
         pricing = pricing_service.resolve_plan(db, data["plan_id"])
@@ -436,6 +485,11 @@ def update(db: Session, admin_id: int, subscription_id: int, payload) -> Subscri
 
     for field, value in data.items():
         setattr(sub, field, value)
+
+    # Every edit must leave the subscription with a salesman, or an explicit "direct sale".
+    if not (sub.salesman_id or sub.direct_sale):
+        db.rollback()
+        require_salesman(None, False)
 
     owner = db.query(User).filter(User.id == sub.user_id).first()
     if override_total is not None:
@@ -482,13 +536,8 @@ def update(db: Session, admin_id: int, subscription_id: int, payload) -> Subscri
         user_id=sub.user_id,
         previous_value=previous,
         new_value={
-            "status": sub.status,
-            "plan_id": sub.plan_id,
-            "products": now_products,
-            "expiry_date": str(sub.expiry_date),
-            "payable_amount": str(sub.payable_amount),
-            "bill_number": bill_payment.invoice_number if bill_payment else None,
-            "payment_id": bill_payment.id if bill_payment else None,
+            **audit_snapshot(db, sub),
+            **({"bill_number": bill_payment.invoice_number} if bill_payment else {}),
         },
         reason=payload.reason,
     )
@@ -518,7 +567,7 @@ def extend(db: Session, admin_id: int, subscription_id: int, days: int, reason: 
     sub = get(db, subscription_id)
     if sub.status == "cancelled":
         ensure_no_other_subscription(db, sub.user_id, exclude_id=sub.id)
-    previous_expiry = sub.expiry_date
+    before = audit_snapshot(db, sub)
 
     base = sub.expiry_date if sub.expiry_date and sub.expiry_date > datetime.utcnow() else datetime.utcnow()
     sub.expiry_date = base + timedelta(days=days)
@@ -534,8 +583,8 @@ def extend(db: Session, admin_id: int, subscription_id: int, days: int, reason: 
         target_type="subscription",
         target_id=sub.id,
         user_id=sub.user_id,
-        previous_value={"expiry_date": str(previous_expiry)},
-        new_value={"expiry_date": str(sub.expiry_date), "days": days},
+        previous_value=before,
+        new_value={**audit_snapshot(db, sub), "days": days},
         reason=reason,
     )
 
@@ -550,7 +599,7 @@ def set_status(db: Session, admin_id: int, subscription_id: int, status: str, re
     sub = get(db, subscription_id)
     if sub.status == "cancelled" and status != "cancelled":
         ensure_no_other_subscription(db, sub.user_id, exclude_id=sub.id)
-    previous_status = sub.status
+    before = audit_snapshot(db, sub)
     sub.status = status
     sub.updated_at = datetime.utcnow()
     db.flush()
@@ -562,8 +611,8 @@ def set_status(db: Session, admin_id: int, subscription_id: int, status: str, re
         target_type="subscription",
         target_id=sub.id,
         user_id=sub.user_id,
-        previous_value={"status": previous_status},
-        new_value={"status": status},
+        previous_value=before,
+        new_value=audit_snapshot(db, sub),
         reason=reason,
     )
 

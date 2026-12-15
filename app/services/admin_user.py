@@ -14,6 +14,7 @@ from app.models.user import User
 from app.schemas.admin_user import UserUpdate
 from app.services import bridge_service
 from app.services import products as product_service
+from app.services import subscription_service
 from app.services.audit_service import log_action
 from app.services.auth_utils import hash_password
 
@@ -116,6 +117,7 @@ def _subscription_summary(sub: Optional[Subscription]) -> dict:
         "id": sub.id,
         "user_id": sub.user_id,
         "salesman_id": getattr(sub, "salesman_id", None),
+        "direct_sale": bool(getattr(sub, "direct_sale", False)),
         "plan_id": sub.plan_id,
         "plan_name": sub.plan_name,
         "billing_cycle": sub.billing_cycle,
@@ -300,6 +302,7 @@ def get_users(
     plan: Optional[str] = None,
     sort: str = "created_at",
     order: str = "desc",
+    ids_only: bool = False,
     subscription_status: Optional[str] = None,
     payment_type: Optional[str] = None,
     payment_status: Optional[str] = None,
@@ -485,6 +488,9 @@ def get_users(
         query = query.order_by(sort_column.asc() if order.lower() == "asc" else sort_column.desc())
 
     total = query.count()
+    if ids_only:
+        # "Select all N matching": every id for the current filters, in list order — no paging cap.
+        return {"ids": [r[0] for r in query.with_entities(User.id).all()], "total": total}
     rows = query.offset((page - 1) * limit).limit(limit).all()
 
     # How many live plans each customer has, so the table can say "+1 more plan".
@@ -518,7 +524,7 @@ def get_users_full_by_ids(db: Session, user_ids: list[int]) -> list[dict]:
     rows = []
     for uid in user_ids:
         try:
-            rows.append(get_user_detail(db, uid))
+            rows.append(get_user_detail(db, uid, with_changes=False))
         except HTTPException:
             continue  # user deleted between selection and export — skip, don't fail the whole export
     return rows
@@ -545,7 +551,7 @@ def _workspace_access(db: Session, user: User, live: list) -> dict:
     return {"allowed": False, "reason": "No active plan that includes ITL AI."}
 
 
-def get_user_detail(db: Session, user_id: int) -> dict:
+def get_user_detail(db: Session, user_id: int, with_changes: bool = True) -> dict:
     user = get_user(db, user_id)
     now = datetime.utcnow()
     all_subs = (
@@ -605,6 +611,8 @@ def get_user_detail(db: Session, user_id: int) -> dict:
         "access_until": access_until,
         "workspace_access": _workspace_access(db, user, live),
         "subscription_history": [_subscription_summary(item) for item in all_subs[:50]],
+        # One line item per edit of the customer's subscription (what changed, when, by whom, salesman).
+        "subscription_changes": subscription_changes(db, user.id, all_subs) if with_changes else [],
         "payment": _payment_summary(payment),
         "ai_usage": _ai_summary(ai_usage),
     }
@@ -908,3 +916,89 @@ def get_user_history(db: Session, user_id: int, page: int = 1, limit: int = 50):
         "limit": limit,
         "total": total,
     }
+
+
+# ── Subscription change history (Users > View > Subscription) ───────────────
+
+_CHANGE_LABELS = {
+    "plan": "Plan", "plan_id": "Plan", "products": "Products", "status": "Status",
+    "start_date": "Start date", "expiry_date": "Expiry date", "renewal_date": "Renewal date",
+    "base_price": "Price (before GST)", "gst_amount": "GST", "payable_amount": "Total (incl. GST)",
+    "auto_renew": "Auto-renew", "source": "Source", "salesman": "Salesman",
+    "days": "Days added", "bill_number": "Bill issued",
+}
+_HIDDEN_CHANGES = {"payment_id", "billing_cycle"}
+
+
+def _change_value(v):
+    if isinstance(v, list):
+        return ", ".join(str(x) for x in v) or None
+    if isinstance(v, bool):
+        return "Yes" if v else "No"
+    return None if v in (None, "", "None") else str(v)
+
+
+def _changes(previous: Optional[dict], new: Optional[dict]) -> list[dict]:
+    previous, new = previous or {}, new or {}
+    out = []
+    for key, value in new.items():
+        if key in _HIDDEN_CHANGES:
+            continue
+        before = _change_value(previous.get(key)) if key in previous else None
+        after = _change_value(value)
+        if key in previous and before == after:
+            continue  # unchanged
+        if key not in previous and after is None:
+            continue
+        out.append({"field": key, "label": _CHANGE_LABELS.get(key, key.replace("_", " ").title()),
+                    "before": before, "after": after})
+    return out
+
+
+def subscription_changes(db: Session, user_id: int, all_subs: list, limit: int = 200) -> list[dict]:
+    """Audit entries for the customer's subscription(s), newest first, as readable line items.
+    A subscription with no entries at all (created before auditing) gets one 'current record' line."""
+    sub_ids = [s.id for s in all_subs]
+    if not sub_ids:
+        return []
+    rows = (
+        db.query(AuditLog)
+        .filter(AuditLog.target_type == "subscription", AuditLog.target_id.in_(sub_ids))
+        .order_by(AuditLog.created_at.desc(), AuditLog.id.desc())
+        .limit(limit)
+        .all()
+    )
+    actor_ids = {r.actor_id for r in rows if r.actor_id} | {s.created_by_admin_id for s in all_subs if s.created_by_admin_id}
+    names = {u.id: u.name for u in db.query(User).filter(User.id.in_(actor_ids)).all()} if actor_ids else {}
+
+    items = [
+        {
+            "id": r.id,
+            "subscription_id": r.target_id,
+            "action": r.action,
+            "action_date": r.created_at,
+            "performed_by": names.get(r.actor_id),
+            "salesman": (r.new_value or {}).get("salesman"),
+            "reason": r.reason,
+            "changes": _changes(r.previous_value, r.new_value),
+        }
+        for r in rows
+    ]
+
+    audited = {r.target_id for r in rows}
+    for sub in all_subs:
+        if sub.id in audited:
+            continue
+        snapshot = subscription_service.audit_snapshot(db, sub)
+        items.append({
+            "id": None,
+            "subscription_id": sub.id,
+            "action": "subscription.record",
+            "action_date": sub.created_at,
+            "performed_by": names.get(sub.created_by_admin_id),
+            "salesman": snapshot.get("salesman"),
+            "reason": None,
+            "changes": _changes(None, snapshot),
+        })
+    items.sort(key=lambda i: i["action_date"] or datetime.min, reverse=True)
+    return items

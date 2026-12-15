@@ -101,6 +101,14 @@ with engine.begin() as _conn:
     ):
         _conn.exec_driver_sql(_sql)
 
+try:
+    with engine.begin() as _conn:
+        _conn.exec_driver_sql("ALTER TABLE subscriptions ADD COLUMN IF NOT EXISTS direct_sale BOOLEAN NOT NULL DEFAULT FALSE")
+except Exception as _e:  # noqa: BLE001
+    import logging as _logging
+
+    _logging.getLogger(__name__).error("Couldn't add subscriptions.direct_sale: %s", _e)
+
 # audit_logs.user_id: which customer an entry is about (powers Users > View > Activity). Run
 # app/scripts/backfill_audit_log_user_id.sql once to fill it for entries written before this column existed.
 try:

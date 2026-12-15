@@ -31,7 +31,7 @@ def get_db():
 
 
 class UserExportRequest(BaseModel):
-    user_ids: list[int] = Field(..., min_items=1, max_items=2000)
+    user_ids: list[int] = Field(..., min_items=1, max_items=50000)
     format: str = Field(..., description="xlsx | docx | pdf")
     detail: str = Field("short", description="short | full")
 
@@ -87,6 +87,7 @@ def get_users(
     product: Optional[str] = Query(None, description="itl_ai | itl_bridge_ai"),
     sort: str = Query("created_at"),
     order: str = Query("desc"),
+    ids_only: bool = Query(False, description="Return every matching user id ({ids, total}) instead of one page."),
     admin: User = Depends(require_admin),
     db: Session = Depends(get_db),
 ):
@@ -112,6 +113,7 @@ def get_users(
         product=product,
         sort=sort,
         order=order,
+        ids_only=ids_only,
     )
 
 
