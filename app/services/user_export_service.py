@@ -113,15 +113,15 @@ def _legacy_row(row: dict) -> list[str]:
     # Notes
     notes = sub.get("notes")
     if notes:
-        founder_details.append(f"Notes: {notes}")
+        founder_details.append(f"{notes}")
 
     # Amounts Paid
-    payments = row.get("payments") or []
+    payments = row.get("subscription") or []
 
     amounts = [
-        str(payment.get("amount"))
+        str(payment.get("payable_amount"))
         for payment in payments
-        if payment.get("amount") is not None
+        if payment.get("payable_amount") is not None
     ]
 
     if amounts:
