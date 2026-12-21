@@ -286,7 +286,42 @@ def get_users_by_ids(db: Session, user_ids: list[int]) -> list[dict]:
 
     query, _, _ = _users_export_base_query(db)
     rows = query.filter(User.id.in_(user_ids)).all()
-    by_id = {user.id: _build_user_row(user, subscription, payment, ai_usage) for user, subscription, payment, ai_usage in rows}
+    by_id = {
+        user.id: _build_user_row(user, subscription, payment, ai_usage)
+        for user, subscription, payment, ai_usage in rows
+    }
+
+    # The base query intentionally joins only the latest payment for the
+    # admin table. Exports need the complete payment history, so fetch all
+    # successful payments for this batch in one query (avoids N+1 queries).
+    successful_payments = (
+        db.query(Payment)
+        .filter(
+            Payment.user_id.in_(user_ids),
+            Payment.status == "success",
+        )
+        .order_by(
+            Payment.user_id.asc(),
+            Payment.paid_at.asc().nullslast(),
+            Payment.created_at.asc(),
+            Payment.id.asc(),
+        )
+        .all()
+    )
+
+    payments_by_user: dict[int, list[dict]] = {uid: [] for uid in user_ids}
+    for payment in successful_payments:
+        payments_by_user.setdefault(payment.user_id, []).append({
+            "id": payment.id,
+            "amount": payment.payable_amount,
+            "currency": payment.currency,
+            "status": payment.status,
+            "paid_at": payment.paid_at,
+        })
+
+    for uid, user_row in by_id.items():
+        user_row["payments"] = payments_by_user.get(uid, [])
+
     # Preserve the order the caller asked for (e.g. the order rows were
     # selected on-screen) rather than whatever order the DB returns.
     return [by_id[uid] for uid in user_ids if uid in by_id]

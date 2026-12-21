@@ -115,9 +115,15 @@ def _legacy_row(row: dict) -> list[str]:
     # Amounts Paid
     payments = row.get("payments") or []
 
-    # Backward compatibility: current query returns only latest payment
-    if not payments and row.get("payment"):
-        payments = [row["payment"]]
+    # Backward compatibility for older row shapes, but never count a
+    # pending/failed/refunded attempt as an amount actually paid.
+    latest_payment = row.get("payment") or {}
+    if (
+        not payments
+        and isinstance(latest_payment, dict)
+        and latest_payment.get("status") == "success"
+    ):
+        payments = [latest_payment]
 
     amounts = []
 
@@ -125,7 +131,11 @@ def _legacy_row(row: dict) -> list[str]:
         if not isinstance(payment, dict):
             continue
 
-        amount = payment.get("payable_amount")
+        # Admin payment summaries expose the value as "amount".
+        # Keep payable_amount as a fallback for older/custom row shapes.
+        amount = payment.get("amount")
+        if amount is None:
+            amount = payment.get("payable_amount")
 
         if amount is not None:
             amounts.append(str(amount))
