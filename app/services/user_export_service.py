@@ -102,11 +102,8 @@ def _legacy_row(row: dict) -> list[str]:
     col4 = _fmt_date_short(sub.get("expiry_date"))
 
     # Founder member detail: the user's own founder record (falls back to the plan note, as before).
-    # col5 = (row.get("founder_details") or "") if row.get("is_founder_member") else (sub.get("notes") or "")
-    # if row.get("is_founder_member") and not col5:
-    #     col5 = "Founder Member"
-
     founder_details = []
+
     if row.get("is_founder_member"):
         founder_details.append("FOUNDER MEMBER")
 
@@ -116,16 +113,27 @@ def _legacy_row(row: dict) -> list[str]:
         founder_details.append(f"{notes}")
 
     # Amounts Paid
-    payments = row.get("subscription") or []
+    payments = row.get("payments") or []
 
-    amounts = [
-        str(payment.get("payable_amount"))
-        for payment in payments
-        if payment.get("payable_amount") is not None
-    ]
+    # Backward compatibility: current query returns only latest payment
+    if not payments and row.get("payment"):
+        payments = [row["payment"]]
+
+    amounts = []
+
+    for payment in payments:
+        if not isinstance(payment, dict):
+            continue
+
+        amount = payment.get("payable_amount")
+
+        if amount is not None:
+            amounts.append(str(amount))
 
     if amounts:
-        founder_details.append(f"Amounts Paid: {', '.join(amounts)}")
+        founder_details.append(
+            f"Amounts Paid: {', '.join(amounts)}"
+        )
 
     col5 = "\n".join(founder_details)
 
