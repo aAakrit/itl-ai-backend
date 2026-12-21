@@ -284,7 +284,7 @@ def build_docx(rows: list[dict], detail: str) -> bytes:
 
     if detail == "short":
         table = doc.add_table(rows=1, cols=len(SHORT_COLUMNS))
-        table.style = "Light Grid"
+        table.style = "Table Grid"
         for i, label in enumerate(SHORT_COLUMNS):
             table.rows[0].cells[i].text = label
         for row in rows:
@@ -299,7 +299,7 @@ def build_docx(rows: list[dict], detail: str) -> bytes:
         for row in rows:
             doc.add_heading(row.get("name") or row.get("email") or f"User #{row.get('id')}", level=2)
             table = doc.add_table(rows=0, cols=2)
-            table.style = "Light List"
+            table.style = "Table List"
             for label, extractor in FULL_FIELDS:
                 cells = table.add_row().cells
                 cells[0].text = label
