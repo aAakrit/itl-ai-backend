@@ -112,6 +112,17 @@ def _legacy_row(row: dict) -> list[str]:
     if notes:
         founder_details.append(f"{notes}")
 
+    # Salesman name(s), resolved from the subscription and successful payments.
+    salesman_names = row.get("salesman_names") or []
+    if not salesman_names:
+        # Compatibility with row shapes that carry a name directly.
+        salesman_name = row.get("salesman_name")
+        if salesman_name:
+            salesman_names = [salesman_name]
+
+    if salesman_names:
+        founder_details.append(f"Salesman: {', '.join(str(name) for name in salesman_names)}")
+
     # Amounts Paid
     payments = row.get("payments") or []
 

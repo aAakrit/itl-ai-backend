@@ -317,10 +317,49 @@ def get_users_by_ids(db: Session, user_ids: list[int]) -> list[dict]:
             "currency": payment.currency,
             "status": payment.status,
             "paid_at": payment.paid_at,
+            "salesman_id": payment.salesman_id,
         })
+
+    # Resolve salesman IDs in one query. A salesman can be assigned at the
+    # subscription level or directly to an individual payment.
+    salesman_ids = set()
+    for user_row in by_id.values():
+        subscription_salesman_id = (user_row.get("subscription") or {}).get("salesman_id")
+        if subscription_salesman_id:
+            salesman_ids.add(subscription_salesman_id)
+        for payment in payments_by_user.get(user_row["id"], []):
+            if payment.get("salesman_id"):
+                salesman_ids.add(payment["salesman_id"])
+
+    salesman_names_by_id = {}
+    if salesman_ids:
+        salesman_users = (
+            db.query(User.id, User.name)
+            .filter(User.id.in_(salesman_ids))
+            .all()
+        )
+        salesman_names_by_id = {user_id: name for user_id, name in salesman_users}
 
     for uid, user_row in by_id.items():
         user_row["payments"] = payments_by_user.get(uid, [])
+
+        # Preserve order and remove duplicates if the same salesperson is
+        # recorded on both the subscription and its payment(s).
+        salesman_ids_for_user = []
+        subscription_salesman_id = (user_row.get("subscription") or {}).get("salesman_id")
+        if subscription_salesman_id:
+            salesman_ids_for_user.append(subscription_salesman_id)
+        salesman_ids_for_user.extend(
+            payment["salesman_id"]
+            for payment in user_row["payments"]
+            if payment.get("salesman_id")
+        )
+        unique_salesman_ids = list(dict.fromkeys(salesman_ids_for_user))
+        user_row["salesman_names"] = [
+            salesman_names_by_id[salesman_id]
+            for salesman_id in unique_salesman_ids
+            if salesman_names_by_id.get(salesman_id)
+        ]
 
     # Preserve the order the caller asked for (e.g. the order rows were
     # selected on-screen) rather than whatever order the DB returns.
