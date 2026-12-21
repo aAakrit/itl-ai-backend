@@ -121,7 +121,7 @@ def _legacy_row(row: dict) -> list[str]:
             salesman_names = [salesman_name]
 
     if salesman_names:
-        founder_details.append(f"Salesman: {', '.join(str(name) for name in salesman_names)}")
+        founder_details.append(f"{', '.join(str(name) for name in salesman_names)}")
 
     # Amounts Paid
     payments = row.get("payments") or []
