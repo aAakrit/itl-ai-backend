@@ -730,6 +730,7 @@ def update_user(db: Session, user_id: int, payload: UserUpdate, admin_id: int):
         raise HTTPException(400, f"Fields cannot be updated here: {', '.join(sorted(invalid_fields))}")
 
     previous = {field: getattr(user, field) for field in data}
+    status_changed = "status" in data and data["status"] != user.status
 
     for field, value in data.items():
         setattr(user, field, value)
@@ -760,8 +761,17 @@ def update_user(db: Session, user_id: int, payload: UserUpdate, admin_id: int):
             target_id=user.id,
         )
 
+    if status_changed and user.status in ("SUSPENDED", "DELETED"):
+        _end_sessions(db, user.id, user.status.lower())
+
     db.commit()
     db.refresh(user)
+
+    if status_changed:
+        if user.status == "DELETED":
+            bridge_service.safe_revoke(user.id)
+        else:
+            _sync_bridge_for(db, user.id)  # suspend / restore access on the AI servers
 
     return {"success": True, "message": "User updated successfully"}
 
@@ -770,6 +780,7 @@ def approve_user(db: Session, user_id: int, admin_id: int, reason: Optional[str]
     user = get_user(db, user_id)
     previous = {"status": user.status, "approved_at": str(user.approved_at) if user.approved_at else None, "approved_by": user.approved_by}
 
+    was_suspended = user.status == "SUSPENDED"
     user.status = "APPROVED"
     user.approved_at = datetime.utcnow()
     user.approved_by = admin_id
@@ -787,7 +798,27 @@ def approve_user(db: Session, user_id: int, admin_id: int, reason: Optional[str]
     )
     db.commit()
 
+    if was_suspended:
+        _sync_bridge_for(db, user.id)  # give back the access that suspension took away
+
     return {"success": True, "message": "User approved successfully"}
+
+
+def _end_sessions(db: Session, user_id: int, reason: str) -> None:
+    """Sign the user out everywhere, right now."""
+    from app.models.session import AuthSession
+
+    db.query(AuthSession).filter(AuthSession.user_id == user_id, AuthSession.is_active.is_(True)).update(
+        {"is_active": False, "invalidated_at": datetime.utcnow(), "invalidation_reason": reason},
+        synchronize_session=False,
+    )
+
+
+def _sync_bridge_for(db: Session, user_id: int) -> None:
+    """Tell the AI servers about the user's current account state (never raises)."""
+    sub = subscription_service.get_active_for_user(db, user_id)
+    if sub is not None:
+        bridge_service.sync_subscription(db, sub)
 
 
 def suspend_user(db: Session, user_id: int, admin_id: int, reason: Optional[str] = None):
@@ -795,6 +826,7 @@ def suspend_user(db: Session, user_id: int, admin_id: int, reason: Optional[str]
     previous = {"status": user.status}
     user.status = "SUSPENDED"
     user.updated_at = datetime.utcnow()
+    _end_sessions(db, user.id, "suspended")
 
     log_action(
         db,
@@ -807,6 +839,8 @@ def suspend_user(db: Session, user_id: int, admin_id: int, reason: Optional[str]
         reason=reason,
     )
     db.commit()
+
+    _sync_bridge_for(db, user.id)  # suspends their access on the AI servers (Claude connectors)
 
     return {"success": True, "message": "User suspended successfully"}
 
@@ -889,6 +923,7 @@ def delete_user(db: Session, user_id: int, admin_id: int, reason: Optional[str] 
         user.password = hash_password(secrets.token_hex(24))  # nobody can sign in to it
         user.is_admin = False
         user.is_staff = False
+        _end_sessions(db, user_id, "deleted")
         for s in db.query(Subscription).filter(Subscription.user_id == user_id, Subscription.status == "active"):
             s.status = "cancelled"
             s.notes = (f"{s.notes}\n" if s.notes else "") + "Account deleted."
@@ -905,8 +940,8 @@ def delete_user(db: Session, user_id: int, admin_id: int, reason: Optional[str] 
     )
     db.commit()
 
+    bridge_service.safe_revoke(user_id, None if removed else db)  # drop their access on the AI servers
     if removed:
-        bridge_service.safe_revoke(user_id)  # also drop their access on the AI servers
         return {"success": True, "message": "User deleted and removed from the database."}
     return {
         "success": True,

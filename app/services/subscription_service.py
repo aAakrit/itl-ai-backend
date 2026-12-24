@@ -162,8 +162,19 @@ def get_latest_for_user(db: Session, user_id: int) -> Optional[Subscription]:
     )
 
 
+def _account_blocked(db: Session, user_id: int) -> bool:
+    """True when the account itself is suspended or deleted. Its subscriptions may still say
+    "active", but nothing under it may be used."""
+    from app.models.user import User
+
+    status = db.query(User.status).filter(User.id == user_id).scalar()
+    return status in ("SUSPENDED", "DELETED")
+
+
 def has_itl_ai_access(db: Session, user_id: int) -> bool:
     """True while the customer has an active, unexpired subscription that includes ITL AI (the workspace)."""
+    if _account_blocked(db, user_id):
+        return False
     now = datetime.utcnow()
     subs = (
         db.query(Subscription)
@@ -179,6 +190,8 @@ def has_itl_ai_access(db: Session, user_id: int) -> bool:
 
 def has_bridge_access(db: Session, user_id: int) -> bool:
     """True while the customer has an active, unexpired subscription that includes ITL Bridge AI."""
+    if _account_blocked(db, user_id):
+        return False
     now = datetime.utcnow()
     subs = (
         db.query(Subscription)

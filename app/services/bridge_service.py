@@ -424,9 +424,13 @@ def sync_subscription(db, sub) -> bool:
 
         all_ok = True
         blocked = blocked_connectors(db, user.id)
+        account_deleted = user.status == "DELETED"
+        account_held = user.status == "SUSPENDED"
         for key in connectors:
             try:
-                if sub.status == "active":
+                if account_deleted:
+                    revoke(uid, connector=key)
+                elif sub.status == "active":
                     upsert_subscription(uid, {
                         "email": user.email,
                         "name": user.name,
@@ -434,7 +438,7 @@ def sync_subscription(db, sub) -> bool:
                         "starts_at": _date(sub.start_date),
                         "expires_at": _date(sub.expiry_date),
                         # An admin-disabled connector keeps its record but is suspended there.
-                        "status": "suspended" if key in blocked else "active",
+                        "status": "suspended" if (key in blocked or account_held) else "active",
                     }, connector=key)
                 elif sub.status == "suspended":
                     upsert_subscription(uid, {"status": "suspended"}, connector=key)
